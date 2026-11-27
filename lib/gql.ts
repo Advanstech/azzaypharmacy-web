@@ -17,6 +17,7 @@ interface GqlOptions {
   timeout?: number;
   retryWithoutClientRef?: boolean;
   attempts?: number;
+  extraHeaders?: Record<string, string>;
 }
 
 function buildApiCandidates(apiUrl: string): string[] {
@@ -256,6 +257,8 @@ async function executeGql<T = unknown>(
   try {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
+      ...(await getOfflineLeaseHeaders(variables)),
+      ...options?.extraHeaders,
     };
     if (token) {
       headers.Authorization = `Bearer ${token}`;
@@ -318,6 +321,8 @@ async function executeGql<T = unknown>(
           const retryHeaders: Record<string, string> = {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${storedToken}`,
+            ...(await getOfflineLeaseHeaders(variables)),
+            ...options?.extraHeaders,
           };
           const retryRes = await fetch(usedApi, {
             method: 'POST',
@@ -330,10 +335,36 @@ async function executeGql<T = unknown>(
             console.log(`[gql] [${queryName}] Retry with stored token succeeded`);
             return retryJson.data as T;
           }
+
         }
       } catch (retryErr) {
         console.warn(`[gql] [${queryName}] Token retry failed:`, retryErr);
       }
+    }
+
+    async function getOfflineLeaseHeaders(variables?: Record<string, unknown>): Promise<Record<string, string>> {
+      const branchIds = [...new Set([
+        variables?.branchId,
+        variables?.sourceBranchId,
+        variables?.destBranchId,
+      ].filter((value): value is string => typeof value === 'string' && value.length > 0))];
+      if (!branchIds.length) return {};
+      const leases: Record<string, string> = {};
+      let deviceId: string | undefined;
+      for (const branchId of branchIds) {
+        const lease = await getKV(`branch_offline_lease:${branchId}`) as
+          | { deviceId?: string; token?: string; expiresAt?: string }
+          | undefined;
+        if (!lease?.deviceId || !lease.token || !lease.expiresAt || new Date(lease.expiresAt).getTime() <= Date.now()) continue;
+        if (deviceId && deviceId !== lease.deviceId) continue;
+        deviceId = lease.deviceId;
+        leases[branchId] = lease.token;
+      }
+      if (!deviceId || !Object.keys(leases).length) return {};
+      return {
+        'X-Offline-Device-ID': deviceId,
+        'X-Offline-Branch-Leases': JSON.stringify(leases),
+      };
     }
 
     if (!res.ok) {

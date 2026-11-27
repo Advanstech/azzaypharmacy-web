@@ -1,8 +1,8 @@
-// Azzay Pharmacy NEXUS — Service Worker v9
+// Azzay Pharmacy NEXUS — Service Worker v10
 // Offline-first app shell: cache-first for hashed _next/static (immutable),
 // network-first for navigations (fresh online, cached offline), SWR for assets.
 
-const CACHE_NAME = 'azzay-nexus-v9';
+const CACHE_NAME = 'azzay-nexus-v10';
 
 // Precached at install — the guaranteed offline entry points
 const PRECACHE_ASSETS = [

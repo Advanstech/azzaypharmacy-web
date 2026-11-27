@@ -21,9 +21,6 @@ import {
   savePendingSale, 
   getKV,
   saveKV,
-  getPendingInventoryDeltas,
-  markInventoryDeltaSynced,
-  recordInventoryDeltaError,
   type PendingSale 
 } from './offline';
 import { errorHandler, ErrorCategory, ErrorSeverity } from './error-handler';
@@ -42,8 +39,6 @@ import {
 } from './connectivity';
 import {
   isTauri,
-  nativeClearInventoryDeltas,
-  nativeGetPendingDeltas,
   nativeListQueue,
   nativeRemoveFromQueue,
   nativeRetryQueuedSale,
@@ -122,12 +117,6 @@ const M_SYNC_SALE = `
     ) {
       id receiptNo totalAmount
     }
-  }
-`;
-
-const M_SYNC_DELTAS = `
-  mutation SyncInventoryDeltas($branchId: String!, $deltas: [InventoryDeltaInput!]!) {
-    syncInventoryDeltas(branchId: $branchId, deltas: $deltas)
   }
 `;
 
@@ -266,6 +255,10 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
         // own mutation+variables; regular sales map flat fields → createSale.
         if (sale.op) {
           const variables = { ...sale.op.variables };
+          const offlineLease = variables._offlineLease as
+            | { deviceId?: string; tokens?: Record<string, string> }
+            | undefined;
+          delete variables._offlineLease;
           const offlineAttachments = variables._offlineAttachments as
             | Partial<Record<ExpenseAttachmentKind, QueuedExpenseAttachment>>
             | undefined;
@@ -282,7 +275,15 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
           const result = await gql<any>(
             sale.op.mutation,
             variables,
-            sale.op.kind === 'transfer-create' ? { retryWithoutClientRef: false } : undefined,
+            {
+              ...(sale.op.kind === 'transfer-create' ? { retryWithoutClientRef: false } : {}),
+              ...(offlineLease?.deviceId && offlineLease.tokens
+                ? { extraHeaders: {
+                    'X-Offline-Device-ID': offlineLease.deviceId,
+                    'X-Offline-Branch-Leases': JSON.stringify(offlineLease.tokens),
+                  } }
+                : {}),
+            },
           );
           if (result && Object.keys(result).length > 0) {
             await deletePendingSale(sale.id);
@@ -329,15 +330,21 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
         }
 
         if (isAuthorizationFailure(errorMsg)) {
-          failedCount++;
-          console.warn(`[sync] Authorization required; preserving queued operation ${sale.id} for retry after sign-in`);
+          console.warn(`[sync] Authorization required; preserving queued operation ${sale.id} for a session with sufficient role`);
           await savePendingSale({
             ...sale,
             _retryCount: 0,
             _lastError: errorMsg,
             _lastRetry: Date.now(),
           });
-          break;
+          if (/invalid token|token expired|401|unauthorized/i.test(errorMsg)) {
+            // The session token itself is rejected — every later op would fail too.
+            failedCount++;
+            break;
+          }
+          // Role-forbidden only: skip this op but keep draining the rest —
+          // otherwise one manager-only op would block the whole queue forever.
+          continue;
         }
 
         failedCount++;
@@ -401,11 +408,6 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
     isSyncing = false;
   }
 
-  // Also sync inventory deltas
-  if (isApiReachable()) {
-    await syncInventoryDeltasFn();
-  }
-
   return { synced: syncedCount, failed: failedCount };
 }
 
@@ -460,64 +462,6 @@ async function syncNativeExpenseAttachments(authUserId: string): Promise<{ synce
   return { synced, failed };
 }
 
-async function syncInventoryDeltasFn() {
-  try {
-    const pendingDeltas = isTauri()
-      ? (await nativeGetPendingDeltas().catch(() => [])).map(d => ({
-          id: d.id,
-          productId: d.product_id,
-          branchId: d.branch_id,
-          quantity: d.quantity,
-          synced: false,
-          timestamp: d.created_at,
-        }))
-      : await getPendingInventoryDeltas();
-
-    if (pendingDeltas.length === 0) return;
-
-    const deltasByBranch: Record<string, any[]> = {};
-    for (const delta of pendingDeltas) {
-      if (!deltasByBranch[delta.branchId]) deltasByBranch[delta.branchId] = [];
-      deltasByBranch[delta.branchId].push(delta);
-    }
-
-    for (const branchId of Object.keys(deltasByBranch)) {
-      const deltas = deltasByBranch[branchId];
-      try {
-        await gql(M_SYNC_DELTAS, {
-          branchId,
-          deltas: deltas.map(d => ({ productId: d.productId, quantity: d.quantity }))
-        });
-
-        const now = Date.now();
-        for (const delta of deltas) {
-          if (isTauri()) {
-            await nativeClearInventoryDeltas([delta.id]).catch(() => {});
-          } else {
-            await markInventoryDeltaSynced(delta.id, now);
-          }
-        }
-      } catch (err: any) {
-        console.error(`[sync] Failed to sync inventory deltas for branch ${branchId}:`, err);
-        errorHandler.logError(
-          'Failed to sync inventory deltas',
-          ErrorCategory.SYNC,
-          ErrorSeverity.WARNING,
-          { branchId },
-          err.stack
-        );
-        if (!isTauri()) {
-          for (const delta of deltas) {
-            await recordInventoryDeltaError(delta.id, err.message);
-          }
-        }
-      }
-    }
-  } catch (err) {
-    console.error('[sync] Error in syncInventoryDeltasFn:', err);
-  }
-}
-
 export function onSyncEvent(callback: (event: SyncEvent) => void): () => void {
   syncListeners.push(callback);
   return () => { syncListeners = syncListeners.filter(l => l !== callback); };
@@ -546,10 +490,21 @@ export async function enqueueOfflineOp(args: {
   kind?: string;
   useWebQueue?: boolean;
   flat?: Partial<PendingSale>;
+  branchIds?: string[];
 }): Promise<void> {
+  const operationName = args.mutation.match(/mutation\s+(\w+)/)?.[1] ?? '';
+  const stockWrite = ['ReceiveInvoice', 'CreatePurchase', 'InitiateTransfer', 'UpdateProductStock', 'CompletePendingSale']
+    .includes(operationName);
+  const inferredBranchIds = args.branchIds ?? [
+    args.variables.branchId,
+    args.variables.sourceBranchId,
+    args.variables.destBranchId,
+  ].filter((branchId): branchId is string => typeof branchId === 'string' && branchId.length > 0);
+  const { attachOfflineLeaseMetadata } = await import('./offline-lease');
+  const queuedVariables = await attachOfflineLeaseMetadata(args.variables, inferredBranchIds, stockWrite);
   if (isTauri() && !args.useWebQueue) {
     const { nativeEnqueueSale } = await import('./tauri-native');
-    await nativeEnqueueSale(args.clientRef, args.variables, args.mutation, args.flat?.cashier_id);
+    await nativeEnqueueSale(args.clientRef, queuedVariables, args.mutation, args.flat?.cashier_id);
     return;
   }
   await savePendingSale({
@@ -563,7 +518,7 @@ export async function enqueueOfflineOp(args: {
     branch_id: args.flat?.branch_id,
     customerName: args.flat?.customerName,
     timestamp: Date.now(),
-    op: { mutation: args.mutation, variables: args.variables, kind: args.kind },
+    op: { mutation: args.mutation, variables: queuedVariables, kind: args.kind },
   });
 }
 
@@ -600,7 +555,7 @@ export async function retryDeadQueue(): Promise<number> {
 
 export async function retryQueuedOperation(id: string): Promise<void> {
   const authUserId = getAuthUserId();
-  if (!authUserId) throw new Error('Sign in as the queued operation owner before retrying it.');
+  if (!authUserId) throw new Error('Sign in before retrying queued operations.');
 
   if (isTauri()) {
     const row = (await nativeListQueue('dead')).find(item => item.id === id);
@@ -608,7 +563,7 @@ export async function retryQueuedOperation(id: string): Promise<void> {
     const variables = JSON.parse(row.variables) as Record<string, unknown>;
     const ownerUserId = variables._syncOwnerId ?? variables.userId;
     if (typeof ownerUserId !== 'string' || !canSyncQueuedOperation(ownerUserId, authUserId)) {
-      throw new Error('Only the user who created this queued operation can retry it.');
+      throw new Error('Sign in before retrying this queued operation.');
     }
     await nativeRetryQueuedSale(id);
     await updateOfflineTransfer(id, undefined, true);
@@ -621,7 +576,7 @@ export async function retryQueuedOperation(id: string): Promise<void> {
     || (typeof queued.op?.variables._syncOwnerId === 'string' ? queued.op.variables._syncOwnerId : undefined)
     || (typeof queued.op?.variables.userId === 'string' ? queued.op.variables.userId : undefined);
   if (!canSyncQueuedOperation(ownerUserId, authUserId)) {
-    throw new Error('Only the user who created this queued operation can retry it.');
+    throw new Error('Sign in before retrying this queued operation.');
   }
   await savePendingSale({ ...queued, _retryCount: 0, _lastError: undefined } as any);
   if (queued.op?.kind === 'transfer-create') await updateOfflineTransfer(id, undefined, true);

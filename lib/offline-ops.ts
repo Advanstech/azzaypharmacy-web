@@ -18,6 +18,12 @@ export function shouldQueueOfflineMutation(err: unknown): boolean {
   return (looksNetworkish || looksTransientHttp) && !looksAuth && !looksValidation;
 }
 
+// Any signed-in user may drain the shared queue. Attribution is safe because
+// the server records each sale against the cashier embedded in the mutation
+// variables (requestedUserId), not the syncing session — critical on shared
+// terminals where cashier A's offline sales sync while cashier B is signed in.
+// Operations the current user's role can't perform fail authorization and stay
+// queued (preserved, not killed) until someone with sufficient role syncs.
 export function canSyncQueuedOperation(ownerUserId: string | undefined, currentUserId: string | null): boolean {
-  return !!ownerUserId && !!currentUserId && ownerUserId === currentUserId;
+  return !!ownerUserId && !!currentUserId;
 }

@@ -14,6 +14,7 @@ import { createContext, useContext, useState, useEffect, useCallback, useMemo, R
 import { gql } from './gql';
 import { Q_BRANCHES } from './gql';
 import { getKV, saveKV } from './offline';
+import { acquireOfflineBranchLease } from './offline-lease';
 
 export interface Branch {
   id: string;
@@ -124,6 +125,35 @@ export function BranchProvider({
     })();
     return () => { cancelled = true; };
   }, [isManager]);
+
+  useEffect(() => {
+    const branchIds = isManager
+      ? branches.map(branch => branch.id)
+      : assignedBranchId
+        ? [assignedBranchId]
+        : [];
+    if (!branchIds.length) return;
+
+    let active = true;
+    const renew = async () => {
+      for (const branchId of branchIds) {
+        if (!active) return;
+        try {
+          await acquireOfflineBranchLease(branchId);
+        } catch (error) {
+          console.warn(`[branch] Could not acquire/renew offline writer lease for ${branchId}:`, error);
+        }
+      }
+    };
+    void renew();
+    const timer = window.setInterval(() => { void renew(); }, 5 * 60 * 1000);
+    window.addEventListener('online', renew);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener('online', renew);
+    };
+  }, [assignedBranchId, branches, isManager]);
 
   const setActiveBranch = useCallback((id: string | null) => {
     if (!isManager) return;

@@ -97,7 +97,8 @@ export default function AdminAuthorizationsPage() {
   const handleApproveRefund = async (id: string) => {
     setActioningId(id);
     try {
-      const result = await gql<any>(M_APPROVE_REFUND, { requestId: id });
+      const refund = refunds.find((item: any) => item.id === id);
+      const result = await gql<any>(M_APPROVE_REFUND, { requestId: id, branchId: refund?.sale?.branchId });
       const ab = result?.approveRefund?.approvedBy;
       setRefunds(prev => prev.map(r => r.id === id ? { ...r, status: 'APPROVED', approvedBy: ab } : r));
       if (detailItem?.id === id) setDetailItem((p: any) => ({ ...p, status: 'APPROVED', approvedBy: ab }));

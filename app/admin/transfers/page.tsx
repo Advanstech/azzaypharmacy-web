@@ -394,7 +394,12 @@ export default function StockTransferPage() {
     setConfirmApproveId(null);
     setActionId(id);
     try {
-      const res = await gql<any>(M_APPROVE_TRANSFER, { transferId: id });
+      const transfer = stockTransfers.find(item => item.id === id) ?? detailItem;
+      const res = await gql<any>(M_APPROVE_TRANSFER, {
+        transferId: id,
+        sourceBranchId: transfer?.sourceBranch?.id,
+        destBranchId: transfer?.destBranch?.id,
+      });
       const updated = res?.approveTransfer;
       if (detailItem?.id === id) setDetailItem(p => p ? { ...p, status: 'APPROVED', approvedBy: updated?.approvedBy } : p);
       await refetchTransfers(activeBranchId, dateFrom, dateTo);
@@ -422,7 +427,12 @@ export default function StockTransferPage() {
   const handleDelete = async (id: string) => {
     setActionId(id);
     try {
-      await gql<any>(M_DELETE_TRANSFER, { transferId: id });
+      const transfer = stockTransfers.find(item => item.id === id) ?? detailItem;
+      await gql<any>(M_DELETE_TRANSFER, {
+        transferId: id,
+        sourceBranchId: transfer?.sourceBranch?.id,
+        destBranchId: transfer?.destBranch?.id,
+      });
       if (detailItem?.id === id) setDetailItem(null);
       await refetchTransfers(activeBranchId, dateFrom, dateTo);
       setTimeout(() => refetchProducts(activeBranchId || undefined), 400);
@@ -437,7 +447,13 @@ export default function StockTransferPage() {
   const handleReject = async (id: string) => {
     setActionId(id);
     try {
-      const res = await gql<any>(M_REJECT_TRANSFER, { transferId: id, reason: rejectReason || undefined });
+      const transfer = stockTransfers.find(item => item.id === id) ?? detailItem;
+      const res = await gql<any>(M_REJECT_TRANSFER, {
+        transferId: id,
+        reason: rejectReason || undefined,
+        sourceBranchId: transfer?.sourceBranch?.id,
+        destBranchId: transfer?.destBranch?.id,
+      });
       const updated = res?.rejectTransfer;
       if (detailItem?.id === id) setDetailItem(p => p ? { ...p, status: 'REJECTED', approvedBy: updated?.approvedBy } : p);
       await refetchTransfers(activeBranchId, dateFrom, dateTo);

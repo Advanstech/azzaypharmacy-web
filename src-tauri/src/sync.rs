@@ -111,14 +111,6 @@ fn is_permanent_error(msg: &str) -> bool {
         || m.contains("graphql")
 }
 
-fn belongs_to_sync_user(variables: &serde_json::Value, user_id: Option<&str>) -> bool {
-    let owner_user_id = variables
-        .get("_syncOwnerId")
-        .or_else(|| variables.get("userId"))
-        .and_then(serde_json::Value::as_str);
-    user_id.is_some() && owner_user_id == user_id
-}
-
 fn validate_graphql_response(body: &str) -> Result<(), String> {
     let response: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("invalid GraphQL response: {e}"))?;
@@ -194,16 +186,17 @@ async fn drain_queue(app: &AppHandle, client: &reqwest::Client, cfg: &SyncConfig
             }
         };
 
-        if !belongs_to_sync_user(&variables, user_id.as_deref()) {
-            log::info!("[sync] leaving queued operation {} for its owner", row.id);
-            continue;
-        }
+        let offline_lease = variables
+            .get("_offlineLease")
+            .cloned()
+            .or_else(|| local_lease_metadata(&conn, &variables));
         if variables.get("_offlineAttachments").is_some() {
             log::debug!("[sync] leaving expense attachments {} for the webview uploader", row.id);
             continue;
         }
         if let Some(values) = variables.as_object_mut() {
             values.remove("_syncOwnerId");
+            values.remove("_offlineLease");
         }
 
         let mutation = row.mutation.as_deref().unwrap_or(SYNC_MUTATION);
@@ -213,6 +206,16 @@ async fn drain_queue(app: &AppHandle, client: &reqwest::Client, cfg: &SyncConfig
             .json(&json!({ "query": mutation, "variables": variables }));
         if let Some(t) = &token {
             req = req.bearer_auth(t);
+        }
+        if let Some(lease) = offline_lease {
+            if let Some(device_id) = lease.get("deviceId").and_then(serde_json::Value::as_str) {
+                req = req.header("X-Offline-Device-ID", device_id);
+            }
+            if let Some(tokens) = lease.get("tokens") {
+                if let Ok(value) = serde_json::to_string(tokens) {
+                    req = req.header("X-Offline-Branch-Leases", value);
+                }
+            }
         }
 
         match req.send().await {
@@ -237,10 +240,24 @@ async fn drain_queue(app: &AppHandle, client: &reqwest::Client, cfg: &SyncConfig
                 if let Some(response_error) = response_error {
                     let response_summary: String = response_error.chars().take(300).collect();
                     let msg = format!("HTTP {status}: {response_summary}");
-                    if status.as_u16() == 401 || status.as_u16() == 403 {
-                        log::warn!("[sync] authorization required for queued sale {}", row.id);
+                    let lower = msg.to_lowercase();
+                    let token_rejected = status.as_u16() == 401
+                        || lower.contains("invalid token")
+                        || lower.contains("token expired")
+                        || lower.contains("unauthorized");
+                    let role_forbidden = status.as_u16() == 403 || lower.contains("forbidden");
+                    if token_rejected || role_forbidden {
+                        // Leave the row pending — never mark failed. A session with
+                        // a valid token / sufficient role can still sync it later.
+                        log::warn!("[sync] authorization required for queued operation {}; leaving pending", row.id);
                         failed += 1;
-                        break;
+                        if token_rejected {
+                            // The session token itself is rejected — every later op fails too.
+                            break;
+                        }
+                        // Role-forbidden only: skip this op but keep draining the rest,
+                        // otherwise one manager-only op would block the whole queue.
+                        continue;
                     }
                     let is_retryable = is_retryable_status(status.as_u16())
                         || is_retryable_error(&msg)
@@ -309,6 +326,63 @@ async fn drain_queue(app: &AppHandle, client: &reqwest::Client, cfg: &SyncConfig
             },
         );
     }
+}
+
+fn local_lease_metadata(
+    conn: &rusqlite::Connection,
+    variables: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let branch_ids = ["branchId", "sourceBranchId", "destBranchId"]
+        .iter()
+        .filter_map(|key| variables.get(*key).and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>();
+    if branch_ids.is_empty() {
+        return None;
+    }
+
+    let mut device_id: Option<String> = None;
+    let mut tokens = serde_json::Map::new();
+    for branch_id in branch_ids {
+        let cache_key = format!("kv:branch_offline_lease:{branch_id}");
+        let raw = match outbox::get_local_cache(conn, &cache_key) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                log::warn!("[sync] no cached offline lease for branch {branch_id}");
+                return None;
+            }
+            Err(error) => {
+                log::error!("[sync] could not read cached offline lease for branch {branch_id}: {error}");
+                return None;
+            }
+        };
+        let lease: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(lease) => lease,
+            Err(error) => {
+                log::error!("[sync] cached offline lease for branch {branch_id} is invalid: {error}");
+                return None;
+            }
+        };
+        let lease_device = match lease.get("deviceId").and_then(serde_json::Value::as_str) {
+            Some(device_id) => device_id,
+            None => {
+                log::error!("[sync] cached offline lease for branch {branch_id} has no device ID");
+                return None;
+            }
+        };
+        let token = match lease.get("token").and_then(serde_json::Value::as_str) {
+            Some(token) => token,
+            None => {
+                log::error!("[sync] cached offline lease for branch {branch_id} has no token");
+                return None;
+            }
+        };
+        if device_id.as_deref().is_some_and(|existing| existing != lease_device) {
+            return None;
+        }
+        device_id = Some(lease_device.to_owned());
+        tokens.insert(branch_id.to_owned(), serde_json::Value::String(token.to_owned()));
+    }
+    Some(serde_json::json!({ "deviceId": device_id?, "tokens": tokens }))
 }
 
 /// Run one drain cycle on demand (manual "sync now" from the UI).
@@ -397,8 +471,9 @@ pub fn spawn_daemon(app: AppHandle, cfg: std::sync::Arc<Mutex<SyncConfig>>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        belongs_to_sync_user, is_retryable_status, next_probe_delay, validate_graphql_response,
+        is_retryable_status, local_lease_metadata, next_probe_delay, validate_graphql_response,
     };
+    use crate::outbox;
     use std::time::Duration;
 
     #[test]
@@ -426,15 +501,45 @@ mod tests {
     }
 
     #[test]
-    fn queued_operations_only_sync_for_their_owner() {
-        let variables = serde_json::json!({ "userId": "cashier-a" });
-        let tagged_variables = serde_json::json!({ "_syncOwnerId": "cashier-a" });
-        let unowned_variables = serde_json::json!({ "branchId": "branch-a" });
+    fn legacy_queue_rows_reuse_cached_branch_lease() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE local_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+            [],
+        )
+        .unwrap();
+        outbox::set_local_cache(
+            &conn,
+            "kv:branch_offline_lease:branch-a",
+            r#"{"deviceId":"device-a","token":"lease-a","expiresAt":"2099-01-01T00:00:00.000Z"}"#,
+        )
+        .unwrap();
 
-        assert!(belongs_to_sync_user(&variables, Some("cashier-a")));
-        assert!(belongs_to_sync_user(&tagged_variables, Some("cashier-a")));
-        assert!(!belongs_to_sync_user(&variables, Some("cashier-b")));
-        assert!(!belongs_to_sync_user(&unowned_variables, Some("cashier-a")));
-        assert!(!belongs_to_sync_user(&variables, None));
+        let metadata =
+            local_lease_metadata(&conn, &serde_json::json!({ "branchId": "branch-a" })).unwrap();
+        assert_eq!(metadata["deviceId"], "device-a");
+        assert_eq!(metadata["tokens"]["branch-a"], "lease-a");
+    }
+
+    #[test]
+    fn legacy_transfer_requires_leases_for_both_branches() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE local_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+            [],
+        )
+        .unwrap();
+        outbox::set_local_cache(
+            &conn,
+            "kv:branch_offline_lease:source",
+            r#"{"deviceId":"device-a","token":"source-token"}"#,
+        )
+        .unwrap();
+
+        assert!(local_lease_metadata(
+            &conn,
+            &serde_json::json!({ "sourceBranchId": "source", "destBranchId": "destination" })
+        )
+        .is_none());
     }
 }

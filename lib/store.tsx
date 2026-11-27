@@ -36,6 +36,7 @@ import {
   type ExpenseAttachmentKind,
   type QueuedExpenseAttachment,
 } from './expense-attachments';
+import { attachOfflineLeaseMetadata } from './offline-lease';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -48,10 +49,13 @@ async function persistPosOperation(
   variables: Record<string, any>,
   sale: PendingSale,
   mutation?: string,
+  branchIds: string[] = [],
+  requireLease = false,
 ): Promise<PosQueueStorage> {
+  const queuedVariables = await attachOfflineLeaseMetadata(variables, branchIds, requireLease);
   if (isTauri()) {
     try {
-      await nativeEnqueueSale(id, variables, mutation, sale.cashier_id);
+      await nativeEnqueueSale(id, queuedVariables, mutation, sale.cashier_id);
       return 'native';
     } catch (error) {
       console.warn('[store] Native POS outbox unavailable; falling back to IndexedDB:', error);
@@ -61,7 +65,7 @@ async function persistPosOperation(
   await savePendingSale({
     ...sale,
     id,
-    op: mutation ? { mutation, variables } : undefined,
+    op: mutation ? { mutation, variables: queuedVariables } : undefined,
   });
   return 'indexeddb';
 }
@@ -139,19 +143,90 @@ function scopeProductToBranch(product: Product, branchId: string | null): Produc
   };
 }
 
+// Merge a branch-scoped products response into the global products_cache
+// WITHOUT dropping products or batch rows belonging to other branches.
+// Previously the branch response overwrote products_cache wholesale, so the
+// global cache silently shrank to one branch's subset — offline branch
+// switching then fell back to incomplete data.
+function mergeBranchProductsIntoCache(cached: Product[] | undefined | null, fetched: Product[], branchId: string): Product[] {
+  const base = Array.isArray(cached) ? [...cached] : [];
+  const indexById = new Map(base.map((p, i) => [p.id, i] as const));
+  for (const fp of fetched) {
+    const idx = indexById.get(fp.id);
+    if (idx === undefined) {
+      indexById.set(fp.id, base.length);
+      base.push(fp);
+      continue;
+    }
+    const existing = base[idx];
+    const existingItems = existing.stockItems ?? [];
+    let stockItems: StockItem[] | undefined;
+    if (Array.isArray(fp.stockItems)) {
+      // Full payload — batch rows are scoped to this branch; keep other branches' rows.
+      stockItems = [...existingItems.filter(item => item.branchId !== branchId), ...fp.stockItems];
+    } else {
+      // Lean POS payload omits batch rows entirely — preserve what we already know.
+      stockItems = existingItems.length ? existingItems : undefined;
+    }
+    base[idx] = {
+      ...existing,
+      ...fp,
+      stockItems,
+      stockQuantity: stockItems?.length
+        ? stockItems.reduce((total, item) => total + Number(item.quantity || 0), 0)
+        : fp.stockQuantity,
+    };
+  }
+  return base;
+}
+
 function decrementBranchStock(product: Product, branchId: string, quantity: number): Product {
   const hasStockRows = Boolean(product.stockItems?.length);
   const hasBranchRows = product.stockItems?.some(item => item.branchId === branchId) ?? false;
   if (hasStockRows && !hasBranchRows && product.branchId !== branchId) return product;
 
+  if (!hasStockRows) {
+    return { ...product, stockQuantity: Math.max(0, Number(product.stockQuantity || 0) - quantity) };
+  }
+
+  // FIFO across the branch's batches (earliest expiry first), mirroring the
+  // server-side deduction in PosService.createSale so optimistic offline stock
+  // matches what the server computes when the sale syncs. The previous version
+  // subtracted the full sale quantity from EVERY batch row — with N batches the
+  // local stock dropped N× too much.
+  let remaining = quantity;
+  const branchRows = product.stockItems!
+    .filter(item => item.branchId === branchId)
+    .sort((a, b) => new Date(a.expiryDate || 0).getTime() - new Date(b.expiryDate || 0).getTime());
+  const deducted = new Map<string, number>();
+  for (const row of branchRows) {
+    if (remaining <= 0) break;
+    const available = Number(row.quantity || 0);
+    if (available <= 0) continue;
+    const take = Math.min(available, remaining);
+    deducted.set(row.id, take);
+    remaining -= take;
+  }
+  // Oversold beyond on-hand stock: overdraft the newest batch, mirroring the
+  // server's behavior of letting the last batch go negative.
+  if (remaining > 0 && branchRows.length > 0) {
+    const last = branchRows[branchRows.length - 1];
+    deducted.set(last.id, (deducted.get(last.id) || 0) + remaining);
+  }
+
+  if (deducted.size === 0) {
+    // No usable batch rows in this branch — fall back to the flat aggregate.
+    return { ...product, stockQuantity: Math.max(0, Number(product.stockQuantity || 0) - quantity) };
+  }
+
+  const stockItems = product.stockItems!.map(item => {
+    const take = deducted.get(item.id);
+    return take ? { ...item, quantity: Number(item.quantity || 0) - take } : item;
+  });
   return {
     ...product,
-    stockQuantity: !hasStockRows || product.branchId === branchId
-      ? Math.max(0, Number(product.stockQuantity || 0) - quantity)
-      : product.stockQuantity,
-    stockItems: product.stockItems?.map(item => item.branchId === branchId
-      ? { ...item, quantity: Math.max(0, Number(item.quantity || 0) - quantity) }
-      : item),
+    stockItems,
+    stockQuantity: stockItems.reduce((total, item) => total + Number(item.quantity || 0), 0),
   };
 }
 
@@ -931,6 +1006,27 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
     };
 
     const queueLocally = async (): Promise<StockTransfer> => {
+      const sourceProducts = products.map(product => {
+        const item = args.items.find(entry => entry.product.id === product.id);
+        return item ? decrementBranchStock(product, args.sourceBranch.id, item.quantity) : product;
+      });
+
+      for (const item of args.items) {
+        const source = products.find(product => product.id === item.product.id) ?? item.product;
+        const hasStockRows = Boolean(source.stockItems?.length);
+        const hasBranchRows = source.stockItems?.some(stock => stock.branchId === args.sourceBranch.id) ?? false;
+        const available = hasStockRows
+          ? source.stockItems!
+            .filter(stock => stock.branchId === args.sourceBranch.id)
+            .reduce((total, stock) => total + Math.max(0, Number(stock.quantity || 0)), 0)
+          : source.branchId === args.sourceBranch.id
+            ? Math.max(0, Number(source.stockQuantity || 0))
+            : 0;
+        if ((hasStockRows && !hasBranchRows) || available < item.quantity) {
+          throw new Error(`Not enough cached stock for ${item.product.name} at ${args.sourceBranch.name}. Reconnect and refresh stock before transferring.`);
+        }
+      }
+
       const createdAt = new Date().toISOString();
       const transfer: StockTransfer = {
         id: clientRef,
@@ -974,6 +1070,26 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
       const stored = ((await getKV('offline_transfers')) || []) as StockTransfer[];
       await saveKV('offline_transfers', [...stored.filter(entry => entry.id !== clientRef), transfer]);
       setStockTransfers(current => [transfer, ...current.filter(entry => entry.id !== clientRef)]);
+
+      // Reserve source stock on this device while the queued transfer awaits
+      // server validation. The server remains authoritative across devices.
+      setProducts(sourceProducts);
+      try {
+        const cachedProducts = await getFromCache('products_cache') as Product[];
+        if (cachedProducts.length) {
+          const cachedUpdated = cachedProducts.map(product => {
+            const item = args.items.find(entry => entry.product.id === product.id);
+            return item ? decrementBranchStock(product, args.sourceBranch.id, item.quantity) : product;
+          });
+          await saveToCache('products_cache', cachedUpdated);
+        }
+        await Promise.all([
+          saveKV(productsSnapshotKey('full', args.sourceBranch.id), sourceProducts),
+          saveKV(productsSnapshotKey('pos', args.sourceBranch.id), sourceProducts),
+        ]);
+      } catch (error) {
+        console.warn('[store] Failed to persist offline transfer stock reservation:', error);
+      }
       if (isApiReachable()) manualSync().catch(err => console.warn('[store] Transfer sync failed:', err));
       return transfer;
     };
@@ -1010,7 +1126,12 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
       const data = await gql<{ products: Product[] }>(Q_PRODUCTS, { branchId: branchId || undefined });
       if (data.products) {
         if (requestId === productsRequestIdRef.current) setProducts(data.products);
-        await saveToCache('products_cache', data.products);
+        if (cacheScopeBranchId) {
+          const cachedNow = await getFromCache('products_cache') as Product[] | undefined;
+          await saveToCache('products_cache', mergeBranchProductsIntoCache(cachedNow, data.products, cacheScopeBranchId));
+        } else {
+          await saveToCache('products_cache', data.products);
+        }
         await saveKV(productsSnapshotKey('full', cacheScopeBranchId), data.products);
         await saveKV(productsSnapshotKey('pos', cacheScopeBranchId), data.products);
       }
@@ -1064,8 +1185,12 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
         };
         const branchProducts = preserveBatches(scopedCached, cacheScopeBranchId);
         if (requestId === productsRequestIdRef.current) setProducts(branchProducts);
-        const cachedNow = await getFromCache('products_cache');
-        await saveToCache('products_cache', preserveBatches(cachedNow, null));
+        const cachedNow = await getFromCache('products_cache') as Product[] | undefined;
+        if (cacheScopeBranchId) {
+          await saveToCache('products_cache', mergeBranchProductsIntoCache(cachedNow, branchProducts, cacheScopeBranchId));
+        } else {
+          await saveToCache('products_cache', preserveBatches(cachedNow, null));
+        }
         await saveKV(productsSnapshotKey('pos', cacheScopeBranchId), branchProducts);
       }
     } catch (e: any) {
@@ -1742,7 +1867,14 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
 
     // Persist before the request so a timeout, app restart, or lost response
     // cannot leave an accepted transaction without a retryable outbox record.
-    const queueStorage = await persistPosOperation(clientRef, variables, pendingRecord);
+    const queueStorage = await persistPosOperation(
+      clientRef,
+      variables,
+      pendingRecord,
+      M_CREATE_SALE,
+      [saleBranchId],
+      !online,
+    );
     const offlineSales = ((await getKV(OFFLINE_SALES_KEY)) || {}) as Record<string, Sale>;
     offlineSales[clientRef] = offlineSale;
     await saveKV(OFFLINE_SALES_KEY, offlineSales);
@@ -1824,13 +1956,18 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
     // Update only the sold branch's stock in the durable cache. The cache can
     // contain batch rows for other branches that must remain untouched.
     try {
-      const cached = await getFromCache('products_cache');
-      const source = cached.length ? cached as Product[] : products;
-      const updatedProducts = source.map(p => {
+      const applySaleDecrement = (list: Product[]) => list.map(p => {
         const soldItem = args.items.find(i => i.product.id === p.id);
         return soldItem ? decrementBranchStock(p, saleBranchId, soldItem.quantity) : p;
       });
-      await saveToCache('products_cache', updatedProducts);
+      const cached = await getFromCache('products_cache');
+      const source = cached.length ? cached as Product[] : products;
+      await saveToCache('products_cache', applySaleDecrement(source));
+      for (const view of ['full', 'pos'] as const) {
+        const key = productsSnapshotKey(view, saleBranchId);
+        const snapshot = await getKV(key) as Product[] | undefined;
+        if (snapshot?.length) await saveKV(key, applySaleDecrement(snapshot));
+      }
     } catch (error) {
       console.warn('[store] Failed to persist branch stock adjustment:', error);
     }
@@ -2042,10 +2179,13 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
     if (!sourceSale) {
       throw new Error('Pending sale details are unavailable locally. Refresh the pending-sales list before completing it.');
     }
+    const saleBranchId = sourceSale.branchId || me.branchId;
+    if (!saleBranchId) throw new Error('Select a branch before completing this sale.');
 
     const variables = {
       saleId: args.saleId,
       userId: me.id,
+      branchId: saleBranchId,
       paymentMethod: args.paymentMethod.toUpperCase(),
       amountPaid: args.amountPaid,
       cashAmount: args.cashAmount,
@@ -2071,11 +2211,15 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
       customerPhone: sourceSale.customerPhone,
       timestamp: Date.now(),
     };
+    const conn = getConnectivity();
+    const online = conn === 'ONLINE' || (conn === 'PROBING' && navigator.onLine !== false);
     const queueStorage = await persistPosOperation(
       completionQueueId,
       variables,
       completionRecord,
       M_COMPLETE_PENDING_SALE,
+      [saleBranchId],
+      !online,
     );
 
     const offlineCompletedSale: Sale = {
@@ -2097,8 +2241,6 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
 
     let completedSale = offlineCompletedSale;
     let isSynced = false;
-    const conn = getConnectivity();
-    const online = conn === 'ONLINE' || (conn === 'PROBING' && navigator.onLine !== false);
     if (online) {
       try {
         console.log('[store] 📤 Sending completePendingSale mutation...', variables);
@@ -2410,13 +2552,14 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
 
   const approveRefund = useCallback(async (requestId: string) => {
     try {
-      await gql(M_APPROVE_REFUND, { requestId });
+      const request = refundRequests.find(item => item.id === requestId);
+      await gql(M_APPROVE_REFUND, { requestId, branchId: request?.sale?.branchId });
       await Promise.all([refetchRefundRequests(), refetchSales(), refetchProducts()]);
     } catch (err: any) {
       setError(err.message || 'Failed to approve refund');
       throw err;
     }
-  }, [refetchRefundRequests, refetchSales, refetchProducts]);
+  }, [refundRequests, refetchRefundRequests, refetchSales, refetchProducts]);
 
   const rejectRefund = useCallback(async (requestId: string) => {
     try {
@@ -2525,7 +2668,8 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
 
   const adjustProductStock = useCallback(async (productId: string, quantity: number, reason: string): Promise<void> => {
     const clientRef = crypto.randomUUID();
-    const variables = { productId, quantity, reason, clientRef };
+    const branchId = products.find(product => product.id === productId)?.branchId || me?.branchId;
+    const variables = { productId, quantity, reason, clientRef, branchId };
 
     try {
       const data = await gql<{ updateProductStock: Product }>(M_UPDATE_PRODUCT_STOCK, variables);
@@ -2540,6 +2684,7 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
         clientRef,
         mutation: M_UPDATE_PRODUCT_STOCK,
         variables,
+        branchIds: branchId ? [branchId] : [],
         flat: {
           items: [{ productId, name: products.find(p => p.id === productId)?.name || productId, qty: Math.abs(quantity), price: 0 }],
           total: 0,
@@ -2816,17 +2961,19 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
   }, []);
 
   const deleteInvoice = useCallback(async (invoiceId: string): Promise<void> => {
-    await gql(M_DELETE_INVOICE, { invoiceId });
+    const branchId = invoices.find(invoice => invoice.id === invoiceId)?.branchId;
+    await gql(M_DELETE_INVOICE, { invoiceId, branchId });
     setInvoices(prev => prev.filter(inv => inv.id !== invoiceId));
     await refetchProducts();
     await refetchPurchases();
     refetchLedger();
-  }, [refetchProducts, refetchPurchases, refetchLedger]);
+  }, [invoices, refetchProducts, refetchPurchases, refetchLedger]);
 
   const deleteSale = useCallback(async (saleId: string): Promise<boolean> => {
     try {
       console.log('[store] Attempting to delete sale:', saleId);
-      const result = await gql<{ deleteSale: boolean }>(M_DELETE_SALE, { saleId });
+      const branchId = sales.find(sale => sale.id === saleId)?.branchId;
+      const result = await gql<{ deleteSale: boolean }>(M_DELETE_SALE, { saleId, branchId });
       console.log('[store] Delete sale result:', result);
       if (result.deleteSale) {
         setSales(prev => prev.filter(s => s.id !== saleId));
@@ -2841,7 +2988,7 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
       console.error('[store] Error details:', error?.message, error?.response);
       return false;
     }
-  }, [refetchProducts, refetchLedger, refetchSales]);
+  }, [sales, refetchProducts, refetchLedger, refetchSales]);
 
   const getProductsBySupplier = useCallback(async (supplierId: string, branchId?: string): Promise<Product[]> => {
     const data = await gql<{ productsBySupplier: Product[] }>(

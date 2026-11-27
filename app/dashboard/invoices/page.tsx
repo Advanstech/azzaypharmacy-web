@@ -36,7 +36,7 @@ const PAYMENT_STATUS = {
 export default function InvoicesPage() {
   const { theme, resolvedTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
-  const { suppliers, products, me, refetchPurchases, createSupplier, createProduct, purchases, recordSupplierPayment, refetchInvoices } = useStore();
+  const { suppliers, products, me, refetchPurchases, createSupplier, createProduct, purchases, recordSupplierPayment, refetchInvoices, refetchProducts } = useStore();
   const { activeBranchId } = useBranch();
   const { addToast } = useToast();
 
@@ -730,6 +730,9 @@ export default function InvoicesPage() {
       setManualLineItems([]);
 
       const refreshTasks: Promise<unknown>[] = [refetchPurchases()];
+      // Stock items were created server-side — pull fresh product stock so POS
+      // and inventory don't keep showing pre-invoice quantities on this device.
+      refreshTasks.push(refetchProducts(activeBranchId ?? undefined).catch(() => undefined));
       if (me?.branchId) {
         refreshTasks.push(
           gql<{ invoices: any[] }>(Q_INVOICES, { branchId: activeBranchId || me.branchId })

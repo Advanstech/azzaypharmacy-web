@@ -29,9 +29,14 @@ export function SyncStatusPill({ onSyncClick }: { onSyncClick?: () => void }) {
         return;
       }
       if (isTauri()) {
-        const [pendingRows, deadRows] = await Promise.all([
+        // Count BOTH queues: the native SQLite outbox and the IndexedDB
+        // fallback (used when the native bridge fails). Previously IndexedDB
+        // rows were invisible here, so queued work could look "synced" when
+        // it wasn't. Dedupe by id in case a row exists in both.
+        const [pendingRows, deadRows, idbSales] = await Promise.all([
           nativeListQueue('pending'),
           nativeListQueue('dead'),
+          getPendingSales().catch(() => []),
         ]);
         const belongsToUser = (row: { variables: string }) => {
           try {
@@ -42,7 +47,19 @@ export function SyncStatusPill({ onSyncClick }: { onSyncClick?: () => void }) {
             return false;
           }
         };
-        setPending(pendingRows.filter(belongsToUser).length);
+        const nativePendingIds = new Set(pendingRows.filter(belongsToUser).map(row => row.id));
+        const idbPendingIds = idbSales
+          .filter(sale => !nativePendingIds.has(sale.id))
+          .filter(sale =>
+            canSyncQueuedOperation(
+              sale.cashier_id
+                || (typeof sale.op?.variables._syncOwnerId === 'string' ? sale.op.variables._syncOwnerId : undefined)
+                || (typeof sale.op?.variables.userId === 'string' ? sale.op.variables.userId : undefined),
+              authUserId,
+            )
+          )
+          .map(sale => sale.id);
+        setPending(nativePendingIds.size + idbPendingIds.length);
         setDead(deadRows.filter(belongsToUser).length);
       } else {
         const sales = await getPendingSales();

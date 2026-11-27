@@ -141,28 +141,6 @@ export async function nativeOpenDrawer(opts?: { printerName?: string; host?: str
   });
 }
 
-// ── Inventory Deltas ─────────────────────────────────────────────────────────
-
-export interface NativeInventoryDelta {
-  id: string;
-  product_id: string;
-  branch_id: string;
-  quantity: number;
-  created_at: number;
-}
-
-export async function nativeRecordInventoryDelta(productId: string, branchId: string, quantity: number): Promise<void> {
-  await tauriInvoke('record_inventory_delta', { productId, branchId, quantity });
-}
-
-export async function nativeGetPendingDeltas(): Promise<NativeInventoryDelta[]> {
-  return tauriInvoke<NativeInventoryDelta[]>('get_pending_deltas');
-}
-
-export async function nativeClearInventoryDeltas(ids: string[]): Promise<void> {
-  await tauriInvoke('clear_inventory_deltas', { ids });
-}
-
 // ── Staff Profiles (durable SQLite cache) ────────────────────────────────────
 
 export interface NativeStaffProfile {

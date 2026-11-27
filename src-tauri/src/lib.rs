@@ -1,5 +1,4 @@
 mod backup;
-mod inventory;
 mod outbox;
 mod printing;
 mod sync;
@@ -83,31 +82,6 @@ fn outbox_retry(app: AppHandle, id: String) -> Result<(), String> {
     )
     .map_err(|e| format!("retry: {e}"))?;
     Ok(())
-}
-
-// ── Inventory commands ───────────────────────────────────────────────────────
-
-#[tauri::command]
-fn record_inventory_delta(
-    app: AppHandle,
-    product_id: String,
-    branch_id: String,
-    quantity: f64,
-) -> Result<(), String> {
-    let conn = inventory::open_for_app(&app)?;
-    inventory::record_delta(&conn, &product_id, &branch_id, quantity)
-}
-
-#[tauri::command]
-fn get_pending_deltas(app: AppHandle) -> Result<Vec<inventory::InventoryDelta>, String> {
-    let conn = inventory::open_for_app(&app)?;
-    inventory::get_pending_deltas(&conn)
-}
-
-#[tauri::command]
-fn clear_inventory_deltas(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
-    let conn = inventory::open_for_app(&app)?;
-    inventory::clear_deltas(&conn, ids)
 }
 
 // ── Backup commands ──────────────────────────────────────────────────────────
@@ -277,9 +251,6 @@ pub fn run() {
             print_receipt,
             print_receipt_tcp,
             open_drawer,
-            record_inventory_delta,
-            get_pending_deltas,
-            clear_inventory_deltas,
             create_backup,
             list_backups,
             restore_backup,

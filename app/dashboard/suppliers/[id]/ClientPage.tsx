@@ -13,20 +13,6 @@ import { useStore } from '@/lib/store';
 import { usePagination } from '@/hooks/use-pagination';
 import { useBranch } from '@/lib/branch-context';
 
-// Fallback suppliers if store is empty
-const FALLBACK_SUPPLIERS = [
-  {"id": "1", "name": "Bedither Pharmaceuticals", "aiScore": 92},
-  {"id": "2", "name": "ADD Pharma Limited", "aiScore": 88},
-  {"id": "3", "name": "Danny Pharma", "aiScore": 79},
-  {"id": "4", "name": "Danadams Pharmaceuticals", "aiScore": 95},
-  {"id": "5", "name": "Jojo Pharmacy", "aiScore": 74},
-  {"id": "6", "name": "Sixx Star Pharmacy", "aiScore": 81},
-  {"id": "7", "name": "Ernest Chemists Ltd", "aiScore": 86},
-  {"id": "8", "name": "Greenlight Pharmacy", "aiScore": 83},
-  {"id": "9", "name": "OA&J Pharmaceuticals", "aiScore": 77},
-  {"id": "10", "name": "MedSupply Ghana Ltd", "aiScore": 94},
-];
-
 export default function SupplierProductsPage() {
   const params = useParams();
   const router = useRouter();
@@ -38,7 +24,7 @@ export default function SupplierProductsPage() {
   
   const searchParams = useSearchParams();
   const supplierId = (params.id as string) || (searchParams?.get('id') as string);
-  const supplier = storeSuppliers.find(s => s.id === supplierId) || FALLBACK_SUPPLIERS.find(s => s.id === supplierId) || FALLBACK_SUPPLIERS[0];
+  const supplier = storeSuppliers.find(s => s.id === supplierId) ?? { id: supplierId, name: 'Unknown supplier', aiScore: 0 } as any;
 
   const [products, setProducts] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -559,7 +545,7 @@ export default function SupplierProductsPage() {
             <h3 className="text-lg font-bold mb-2" style={{ color: c.text }}>Move Product</h3>
             <p className="text-sm mb-4" style={{ color: c.muted }}>Select target supplier for <b>{moveProduct.name}</b></p>
             <div className="space-y-2 max-h-60 overflow-y-auto mb-6 pr-2">
-              {(storeSuppliers.length > 0 ? storeSuppliers : FALLBACK_SUPPLIERS).filter(s => s.id !== supplierId).map(s => (
+              {storeSuppliers.filter(s => s.id !== supplierId).map(s => (
                 <button
                   key={s.id}
                   onClick={() => handleMove(s.id)}
