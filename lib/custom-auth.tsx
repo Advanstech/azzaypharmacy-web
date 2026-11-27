@@ -380,13 +380,15 @@ export function CustomAuthProvider({ children }: { children: ReactNode }) {
   };
 
   const signOut = useCallback(async () => {
-    // Record logout and set off-duty in staff activity log before clearing token
+    // Record logout in the staff activity log — fire-and-forget. Sign-out must
+    // NEVER block on the network: when the API is down each fetch attempt can
+    // hang for the full 90s timeout (×2 retries × multiple endpoint candidates),
+    // making the Exit button look dead for minutes.
     const currentUserId = userRef.current?.id;
-    try {
-      if (currentUserId) {
-        await gql(M_RECORD_STAFF_LOGOUT, { userId: currentUserId });
-      }
-    } catch (_) {}
+    if (currentUserId) {
+      void gql(M_RECORD_STAFF_LOGOUT, { userId: currentUserId }, { timeout: 4000, attempts: 1 })
+        .catch(() => {});
+    }
 
     setAuthToken(null);
     setUser(null);
