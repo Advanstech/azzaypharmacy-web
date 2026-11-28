@@ -246,6 +246,18 @@ pub fn retry_authorization_failures(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Revive dead rows so the daemon retries them on the next drain cycle.
+/// Attempts are preserved: a row that fails again re-dies after a single
+/// attempt, so poisoned rows cost at most one request per drain cycle while
+/// rows killed by a transient server outage recover without user intervention.
+pub fn revive_dead(conn: &Connection) -> Result<usize, String> {
+    conn.execute(
+        "UPDATE pending_sales SET status = 'pending' WHERE status = 'dead'",
+        [],
+    )
+    .map_err(|e| format!("revive_dead: {e}"))
+}
+
 pub fn mark_failed(
     conn: &Connection,
     id: &str,

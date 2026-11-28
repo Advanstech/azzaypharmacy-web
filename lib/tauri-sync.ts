@@ -66,6 +66,7 @@ let started = false;
 
 const FLUSH_INTERVAL_MS = 60_000;
 const MAX_RETRIES = 10;
+const PARKED_RETRY_COOLDOWN_MS = 15 * 60 * 1000;
 const OFFLINE_TRANSFERS_KEY = 'offline_transfers';
 
 function isAuthorizationFailure(message: string): boolean {
@@ -246,7 +247,12 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
     for (const sale of pendingSales) {
       const retryCount = sale._retryCount || 0;
       const authPaused = isAuthorizationFailure(sale._lastError || '');
-      if (sale.op && retryCount >= MAX_RETRIES && !authPaused) continue;
+      // Rows parked after MAX_RETRIES are never abandoned: after a cooldown they
+      // earn another attempt. Most "permanent" failures are transient server-side
+      // bugs (bad deploy, missing table) that heal without any user action.
+      const parked = retryCount >= MAX_RETRIES && !authPaused;
+      const cooledDown = Date.now() - (sale._lastRetry || 0) > PARKED_RETRY_COOLDOWN_MS;
+      if (parked && !cooledDown) continue;
       // Re-check reachability mid-loop — bail early if we went offline
       if (!isApiReachable()) break;
 
@@ -370,8 +376,16 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
               _lastRetry: Date.now(),
             });
           } else {
-            console.warn(`[sync] ⚠️ Retiring permanently invalid sale ${sale.id}`);
-            await deletePendingSale(sale.id);
+            // Never destroy sale data. Park it exactly like queued ops — a human
+            // or a healed server can still recover it, and the cooldown logic
+            // above retries it periodically.
+            console.warn(`[sync] ⚠️ Pausing sale ${sale.id} after ${nextRetryCount} permanent failures — data preserved`);
+            await savePendingSale({
+              ...sale,
+              _retryCount: nextRetryCount,
+              _lastError: errorMsg,
+              _lastRetry: Date.now(),
+            });
           }
         } else {
           await savePendingSale({
@@ -500,8 +514,9 @@ export async function enqueueOfflineOp(args: {
     args.variables.sourceBranchId,
     args.variables.destBranchId,
   ].filter((branchId): branchId is string => typeof branchId === 'string' && branchId.length > 0);
-  const { attachOfflineLeaseMetadata } = await import('./offline-lease');
-  const queuedVariables = await attachOfflineLeaseMetadata(args.variables, inferredBranchIds, stockWrite);
+  void inferredBranchIds;
+  void stockWrite;
+  const queuedVariables = args.variables;
   if (isTauri() && !args.useWebQueue) {
     const { nativeEnqueueSale } = await import('./tauri-native');
     await nativeEnqueueSale(args.clientRef, queuedVariables, args.mutation, args.flat?.cashier_id);

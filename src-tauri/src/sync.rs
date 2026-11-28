@@ -162,6 +162,15 @@ async fn drain_queue(app: &AppHandle, client: &reqwest::Client, cfg: &SyncConfig
         }
     };
 
+    // Dead rows are never permanent evidence of bad data — most are victims of
+    // transient server outages. Revive them so every drain cycle is a fresh
+    // chance to sync; rows that genuinely cannot sync re-die cheaply.
+    match outbox::revive_dead(&conn) {
+        Ok(n) if n > 0 => log::info!("[sync] revived {n} dead queued operations for retry"),
+        Err(e) => log::warn!("[sync] dead-row revival failed: {e}"),
+        _ => {}
+    }
+
     let rows = match outbox::list(&conn, "pending") {
         Ok(r) => r,
         Err(e) => {
@@ -262,7 +271,10 @@ async fn drain_queue(app: &AppHandle, client: &reqwest::Client, cfg: &SyncConfig
                     let is_retryable = is_retryable_status(status.as_u16())
                         || is_retryable_error(&msg)
                         || (status.as_u16() >= 500 && status.as_u16() < 600);
-                    let dead_after = if is_retryable { MAX_ATTEMPTS } else { 1 };
+                    // No failure is instant-death: even "validation" errors are
+                    // frequently server-side bugs (e.g. a missing table or a
+                    // crashed deploy) that heal once the server recovers.
+                    let dead_after = MAX_ATTEMPTS;
                     let dead = outbox::mark_failed(&conn, &row.id, &msg, dead_after).unwrap_or(false);
                     if is_permanent_error(&msg) && dead {
                         log::warn!("[sync] sale {} retired as dead: {}", row.id, msg);

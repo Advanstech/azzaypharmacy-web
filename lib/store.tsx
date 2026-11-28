@@ -52,7 +52,12 @@ async function persistPosOperation(
   branchIds: string[] = [],
   requireLease = false,
 ): Promise<PosQueueStorage> {
-  const queuedVariables = await attachOfflineLeaseMetadata(variables, branchIds, requireLease);
+  // Offline lease metadata is no longer attached: the server dropped lease
+  // enforcement, and requiring a lease here would have blocked offline queuing
+  // entirely once cached leases expired.
+  const queuedVariables = variables;
+  void branchIds;
+  void requireLease;
   if (isTauri()) {
     try {
       await nativeEnqueueSale(id, queuedVariables, mutation, sale.cashier_id);
