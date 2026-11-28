@@ -112,7 +112,7 @@ fn is_permanent_error(msg: &str) -> bool {
         || m.contains("graphql")
 }
 
-fn validate_graphql_response(body: &str) -> Result<(), String> {
+fn validate_graphql_response(body: &str, expected_sale: bool) -> Result<(), String> {
     let response: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("invalid GraphQL response: {e}"))?;
 
@@ -127,8 +127,20 @@ fn validate_graphql_response(body: &str) -> Result<(), String> {
         }
     }
 
-    if !response.get("data").is_some_and(serde_json::Value::is_object) {
-        return Err("GraphQL response is missing data".into());
+    let data = response
+        .get("data")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| "GraphQL response is missing data".to_string())?;
+
+    if expected_sale
+        && !data
+            .get("createSale")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|sale| sale.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+    {
+        return Err("GraphQL response is missing the created sale".into());
     }
 
     Ok(())
@@ -267,7 +279,7 @@ async fn drain_queue(app: &AppHandle, client: &reqwest::Client, cfg: &SyncConfig
                     }
                 };
                 let response_error = if status.is_success() {
-                    validate_graphql_response(&body).err()
+                    validate_graphql_response(&body, is_sale_op).err()
                 } else {
                     Some(body.clone())
                 };
@@ -531,11 +543,12 @@ mod tests {
 
     #[test]
     fn only_valid_graphql_data_responses_are_accepted() {
-        assert!(validate_graphql_response(r#"{"data":{"createSale":{"id":"sale-1"}}}"#).is_ok());
-        assert!(validate_graphql_response(r#"{"data":{},"errors":[]}"#).is_ok());
-        assert!(validate_graphql_response(r#"{"data":{"createSale":null},"errors":[{"message":"rejected"}]}"#).is_err());
-        assert!(validate_graphql_response(r#"{"errors":[{"message":"rejected"}]}"#).is_err());
-        assert!(validate_graphql_response("not json").is_err());
+        assert!(validate_graphql_response(r#"{"data":{"createSale":{"id":"sale-1"}}}"#, true).is_ok());
+        assert!(validate_graphql_response(r#"{"data":{"createSale":null},"errors":[{"message":"rejected"}]}"#, true).is_err());
+        assert!(validate_graphql_response(r#"{"data":{},"errors":[]}"#, true).is_err());
+        assert!(validate_graphql_response(r#"{"data":{},"errors":[]}"#, false).is_ok());
+        assert!(validate_graphql_response(r#"{"errors":[{"message":"rejected"}]}"#, false).is_err());
+        assert!(validate_graphql_response("not json", false).is_err());
     }
 
     #[test]

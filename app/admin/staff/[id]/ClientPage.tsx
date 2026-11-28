@@ -9,6 +9,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { useStore } from '@/lib/store';
 import { useToast } from '@/components/pharma-toast';
 import { gql, Q_BRANCHES, Q_STAFF_ACTIVITIES, M_SET_STAFF_PIN } from '@/lib/gql';
+import { onSyncEvent } from '@/lib/tauri-sync';
 import { 
   ArrowLeft, Mail, Phone, MapPin, Calendar, Award, Briefcase, Shield,
   Clock, Activity, Package, ShoppingCart, DollarSign, UserCheck,
@@ -100,6 +101,8 @@ interface Activity {
   amount?: number;
   details?: string;
   date?: number;
+  clientRef?: string;
+  syncPending?: boolean;
 }
 
 interface StaffActivitiesResponse {
@@ -387,6 +390,12 @@ export default function StaffDetailPage() {
     }
   }, [staffId, startDate, endDate, activityPage]);
 
+  useEffect(() => onSyncEvent(event => {
+    if (event.type === 'sync:complete' && (event.syncedCount ?? 0) > 0) {
+      void fetchActivities();
+    }
+  }), [fetchActivities]);
+
   useEffect(() => {
     if (!mounted || !staffId) return;
     if (!startDate || !endDate) {
@@ -404,8 +413,13 @@ export default function StaffDetailPage() {
   const staff = liveStaffMember ?? STAFF.find(s => s.id === staffId);
   
   const liveActivities = useMemo(() => {
-    const today = new Date().toISOString().split('T')[0];
-    const staffSales = sales.filter(s => (s.cashierId === staffId || s.user?.id === staffId) && new Date(s.createdAt).toISOString().split('T')[0] === today);
+    const from = startDate ? Date.parse(`${startDate}T00:00:00.000Z`) : Number.NEGATIVE_INFINITY;
+    const to = endDate ? Date.parse(`${endDate}T23:59:59.999Z`) : Number.POSITIVE_INFINITY;
+    const staffSales = sales.filter(sale => {
+      const timestamp = new Date(sale.createdAt).getTime();
+      const ownerId = sale._syncOwnerId || sale.cashierId || sale.user?.id;
+      return ownerId === staffId && timestamp >= from && timestamp <= to;
+    });
     return staffSales.map(sale => ({
       id: sale.id,
       type: 'sale' as const,
@@ -413,9 +427,11 @@ export default function StaffDetailPage() {
       details: undefined,
       timestamp: new Date(sale.createdAt).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' }).replace(',', ''),
       amount: sale.totalAmount,
-      date: new Date(sale.createdAt).getTime()
+      date: new Date(sale.createdAt).getTime(),
+      clientRef: sale.clientRef,
+      syncPending: sale._syncStatus === 'PENDING' || sale._isSynced === false,
     })).sort((a, b) => b.date - a.date);
-  }, [sales, staffId]);
+  }, [sales, staffId, startDate, endDate]);
 
   const baseActivities = useMemo(
     () => (ACTIVITIES[staffId] || []).map((activity) => ({
@@ -427,8 +443,19 @@ export default function StaffDetailPage() {
 
   const { allActivities, totalPages } = useMemo(() => {
     if (activitiesLoaded) {
+      const syncedClientRefs = new Set(
+        sales
+          .filter(sale => sale._syncStatus !== 'PENDING' && sale._isSynced !== false)
+          .map(sale => sale.clientRef)
+          .filter((clientRef): clientRef is string => !!clientRef),
+      );
+      const pendingLocalSales = liveActivities.filter(activity =>
+        activity.syncPending && (!activity.clientRef || !syncedClientRefs.has(activity.clientRef))
+      );
+      const mergedActivities = [...pendingLocalSales, ...backendActivities]
+        .sort((a, b) => (b.date ?? toActivityDate(b.timestamp)) - (a.date ?? toActivityDate(a.timestamp)));
       return {
-        allActivities: backendActivities,
+        allActivities: mergedActivities,
         totalPages: Math.max(1, activitiesMeta.totalPages || 1),
       };
     }
@@ -437,7 +464,7 @@ export default function StaffDetailPage() {
       allActivities: list,
       totalPages: Math.max(1, Math.ceil(list.length / ITEMS_PER_PAGE)),
     };
-  }, [activitiesLoaded, backendActivities, liveActivities, baseActivities, activitiesMeta.totalPages]);
+  }, [activitiesLoaded, backendActivities, liveActivities, baseActivities, activitiesMeta.totalPages, sales]);
 
   const paginatedActivities = activitiesLoaded
     ? allActivities

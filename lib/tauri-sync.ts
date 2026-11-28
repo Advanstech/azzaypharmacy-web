@@ -39,6 +39,7 @@ import {
 } from './connectivity';
 import {
   isTauri,
+  nativeEnqueueSale,
   nativeListQueue,
   nativeRemoveFromQueue,
   nativeRetryQueuedSale,
@@ -68,6 +69,7 @@ const FLUSH_INTERVAL_MS = 60_000;
 const MAX_RETRIES = 10;
 const PARKED_RETRY_COOLDOWN_MS = 15 * 60 * 1000;
 const OFFLINE_TRANSFERS_KEY = 'offline_transfers';
+const OFFLINE_SALES_KEY = 'offline_sales';
 
 function isAuthorizationFailure(message: string): boolean {
   return /\b(?:401|403)\b|unauthorized|forbidden|invalid token|token expired/i.test(message);
@@ -123,6 +125,146 @@ const M_SYNC_SALE = `
   }
 `;
 
+interface OfflineSaleSnapshot {
+  id?: string;
+  clientRef?: string;
+  status?: string;
+  _syncStatus?: string;
+  _isSynced?: boolean;
+  _syncOwnerId?: string;
+  cashierId?: string;
+  user?: { id?: string; name?: string };
+  branchId?: string;
+  createdAt?: string;
+  totalAmount?: number;
+  amountPaid?: number;
+  paymentMethod?: string;
+  cashAmount?: number;
+  momoAmount?: number;
+  customerId?: string;
+  customerName?: string;
+  customerPhone?: string;
+  customerEmail?: string;
+  items?: Array<{
+    productId?: string;
+    quantity?: number;
+    unitPrice?: number;
+    product?: { id?: string; name?: string };
+  }>;
+}
+
+/**
+ * Restore completed local sales that no longer have an outbox row.
+ * The stable clientRef makes retries safe if the server already accepted a sale.
+ */
+async function recoverOfflineSales(): Promise<number> {
+  const cached = await getKV(OFFLINE_SALES_KEY);
+  if (!cached || typeof cached !== 'object' || Array.isArray(cached)) return 0;
+
+  const queuedIds = new Set((await getPendingSales()).map(sale => sale.id));
+  if (isTauri()) {
+    try {
+      const nativeRows = await Promise.all([
+        nativeListQueue('pending'),
+        nativeListQueue('dead'),
+      ]);
+      for (const row of nativeRows.flat()) queuedIds.add(row.id);
+    } catch (error) {
+      console.error('[sync] Could not inspect native outbox during local-sale recovery:', error);
+      return 0;
+    }
+  }
+
+  let recovered = 0;
+  for (const sale of Object.values(cached as Record<string, OfflineSaleSnapshot>)) {
+    if (
+      sale.status !== 'COMPLETED'
+      || sale._syncStatus === 'SYNCED'
+      || sale._isSynced === true
+    ) continue;
+
+    const clientRef = sale.clientRef || sale.id;
+    const userId = sale._syncOwnerId || sale.cashierId || sale.user?.id;
+    if (!clientRef || !userId || !sale.branchId || !sale.paymentMethod || !sale.items?.length) {
+      console.error('[sync] Cannot recover incomplete local sale record:', sale.id || clientRef || 'unknown');
+      continue;
+    }
+    if (queuedIds.has(clientRef) || (sale.id && queuedIds.has(sale.id))) continue;
+
+    const items = sale.items.map(item => ({
+      productId: item.productId || item.product?.id,
+      quantity: item.quantity,
+    }));
+    if (items.some(item =>
+      !item.productId || typeof item.quantity !== 'number' || !Number.isFinite(item.quantity) || item.quantity <= 0
+    )) {
+      console.error(`[sync] Cannot recover local sale ${clientRef}: item details are incomplete`);
+      continue;
+    }
+
+    const totalAmount = Number(sale.totalAmount);
+    const amountPaid = Number(sale.amountPaid ?? sale.totalAmount);
+    if (!Number.isFinite(totalAmount) || !Number.isFinite(amountPaid)) {
+      console.error(`[sync] Cannot recover local sale ${clientRef}: invalid sale amounts`);
+      continue;
+    }
+
+    const createdAt = sale.createdAt ? new Date(sale.createdAt) : undefined;
+    const timestamp = createdAt && !Number.isNaN(createdAt.getTime()) ? createdAt.getTime() : Date.now();
+    const variables: Record<string, unknown> = {
+      userId,
+      branchId: sale.branchId,
+      items,
+      paymentMethod: sale.paymentMethod.toUpperCase(),
+      amountPaid,
+      customerId: sale.customerId,
+      customerName: sale.customerName,
+      customerPhone: sale.customerPhone,
+      customerEmail: sale.customerEmail,
+      cashAmount: sale.cashAmount,
+      momoAmount: sale.momoAmount,
+      clientRef,
+      ...(createdAt && !Number.isNaN(createdAt.getTime()) ? { soldAt: createdAt.toISOString() } : {}),
+    };
+
+    try {
+      if (isTauri()) {
+        await nativeEnqueueSale(clientRef, variables, M_SYNC_SALE, userId);
+      } else {
+        await savePendingSale({
+          id: clientRef,
+          items: sale.items.map((item, index) => ({
+            productId: items[index].productId,
+            name: item.product?.name || 'Product',
+            qty: item.quantity!,
+            price: item.unitPrice ?? 0,
+          })),
+          total: totalAmount,
+          payment_method: sale.paymentMethod,
+          cashier_name: sale.user?.name || 'Unknown',
+          cashier_id: userId,
+          branch_name: 'Unknown',
+          branch_id: sale.branchId,
+          customerId: sale.customerId,
+          customerName: sale.customerName,
+          customerPhone: sale.customerPhone,
+          customerEmail: sale.customerEmail,
+          cashAmount: sale.cashAmount,
+          momoAmount: sale.momoAmount,
+          timestamp,
+          op: { mutation: M_SYNC_SALE, variables },
+        });
+      }
+      queuedIds.add(clientRef);
+      recovered++;
+      console.warn(`[sync] Restored missing outbox entry for local sale ${clientRef} (cashier ${userId})`);
+    } catch (error) {
+      console.error(`[sync] Failed to restore outbox entry for local sale ${clientRef}:`, error);
+    }
+  }
+  return recovered;
+}
+
 /**
  * Initialize the sync engine — call once from the store provider.
  * Safe to call multiple times.
@@ -171,7 +313,7 @@ export async function initTauriSync() {
     }).catch(e => console.warn('[sync] native connectivity listener failed:', e));
 
     // The daemon drains on its own schedule — just kick it once at startup.
-    setTimeout(() => nativeSyncNow().catch(() => {}), 2000);
+    setTimeout(() => syncPendingSales().catch(error => console.error('[sync] startup sync failed:', error)), 2000);
     return;
   }
 
@@ -187,12 +329,6 @@ export async function initTauriSync() {
 
 /** Push all queued sales to the server, oldest first. */
 export async function syncPendingSales(): Promise<{ synced: number; failed: number }> {
-  if (isTauri()) {
-    // Rust daemon owns the native SQLite outbox — kick it; progress arrives
-    // via nexus://sync-status. Then keep going: sales that fell back to the
-    // webview IndexedDB queue (native bridge failure) still drain below.
-    nativeSyncNow().catch(e => console.warn('[sync] native drain kick failed:', e));
-  }
   if (isSyncing) return { synced: 0, failed: 0 };
   if (!isApiReachable()) {
     // Kick a probe — if it succeeds, connectivity handler will call us back
@@ -208,6 +344,14 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
   let failedCount = 0;
 
   try {
+    await recoverOfflineSales();
+    if (isTauri()) {
+      // Rust daemon owns the native SQLite outbox. Reconcile local completed
+      // sales first, then kick the native drain; IndexedDB fallback rows drain
+      // through this function below.
+      nativeSyncNow().catch(e => console.warn('[sync] native drain kick failed:', e));
+    }
+
     if (isTauri()) {
       const nativeResults = await syncNativeExpenseAttachments(authUserId);
       syncedCount += nativeResults.synced;
@@ -300,7 +444,10 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
                 : {}),
             },
           );
-          if (result && Object.keys(result).length > 0) {
+          const saleCreated = isSaleOp
+            ? typeof result?.createSale?.id === 'string' && result.createSale.id.length > 0
+            : result && Object.keys(result).length > 0;
+          if (saleCreated) {
             await deletePendingSale(sale.id);
             if (sale.op.kind === 'transfer-create') await updateOfflineTransfer(sale.id);
             syncedCount++;
@@ -328,10 +475,12 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
             soldAt: sale.timestamp ? new Date(sale.timestamp).toISOString() : undefined,
           });
 
-          if (result?.createSale) {
+          if (typeof result?.createSale?.id === 'string' && result.createSale.id.length > 0) {
             await deletePendingSale(sale.id);
             syncedCount++;
             console.log(`[sync] ✅ Synced sale ${sale.id} → ${result.createSale.receiptNo}`);
+          } else {
+            throw new Error('Sale sync returned no created sale');
           }
         }
       } catch (err: any) {
@@ -614,7 +763,6 @@ export async function manualSync() {
     const reachable = await nativeProbeApi(getCurrentApiUrl()).catch(() => false);
     if (reachable) {
       await retryDeadQueue();
-      await nativeSyncNow().catch(() => {});
       // Drain any IndexedDB fallback rows the native daemon doesn't own
       return syncPendingSales();
     }
