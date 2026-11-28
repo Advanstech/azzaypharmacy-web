@@ -136,6 +136,7 @@ interface OfflineSaleSnapshot {
   user?: { id?: string; name?: string };
   branchId?: string;
   createdAt?: string;
+  timestamp?: number;
   totalAmount?: number;
   amountPaid?: number;
   paymentMethod?: string;
@@ -209,8 +210,13 @@ async function recoverOfflineSales(): Promise<number> {
       continue;
     }
 
-    const createdAt = sale.createdAt ? new Date(sale.createdAt) : undefined;
-    const timestamp = createdAt && !Number.isNaN(createdAt.getTime()) ? createdAt.getTime() : Date.now();
+    const parsedCreatedAt = sale.createdAt ? Date.parse(sale.createdAt) : sale.timestamp;
+    if (typeof parsedCreatedAt !== 'number' || !Number.isFinite(parsedCreatedAt)) {
+      console.error(`[sync] Cannot recover local sale ${clientRef}: missing a valid original sale date`);
+      continue;
+    }
+    const timestamp = parsedCreatedAt;
+    const soldAt = new Date(timestamp).toISOString();
     const variables: Record<string, unknown> = {
       userId,
       branchId: sale.branchId,
@@ -224,7 +230,7 @@ async function recoverOfflineSales(): Promise<number> {
       cashAmount: sale.cashAmount,
       momoAmount: sale.momoAmount,
       clientRef,
-      ...(createdAt && !Number.isNaN(createdAt.getTime()) ? { soldAt: createdAt.toISOString() } : {}),
+      soldAt,
     };
 
     try {
