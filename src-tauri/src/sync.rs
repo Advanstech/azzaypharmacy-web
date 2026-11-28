@@ -29,14 +29,15 @@ const SYNC_MUTATION: &str = r#"mutation SyncSale(
   $paymentMethod: PaymentMethod!, $amountPaid: Float!,
   $customerId: String, $customerName: String, $customerPhone: String,
   $customerEmail: String, $cashAmount: Float, $momoAmount: Float,
-  $clientRef: String
+  $clientRef: String, $soldAt: String
 ) {
   createSale(
     userId: $userId, branchId: $branchId, items: $items,
     paymentMethod: $paymentMethod, amountPaid: $amountPaid,
     customerId: $customerId, customerName: $customerName,
     customerPhone: $customerPhone, customerEmail: $customerEmail,
-    cashAmount: $cashAmount, momoAmount: $momoAmount, clientRef: $clientRef
+    cashAmount: $cashAmount, momoAmount: $momoAmount, clientRef: $clientRef,
+    soldAt: $soldAt
   ) { id receiptNo totalAmount }
 }"#;
 
@@ -208,7 +209,32 @@ async fn drain_queue(app: &AppHandle, client: &reqwest::Client, cfg: &SyncConfig
             values.remove("_offlineLease");
         }
 
-        let mutation = row.mutation.as_deref().unwrap_or(SYNC_MUTATION);
+        let is_sale_op = row
+            .mutation
+            .as_deref()
+            .map(|m| m.contains("createSale"))
+            .unwrap_or(true);
+        let mutation = if is_sale_op {
+            // Frozen mutation copies in old rows predate soldAt support — always
+            // sync sales through the canonical current mutation instead.
+            SYNC_MUTATION
+        } else {
+            row.mutation.as_deref().unwrap_or(SYNC_MUTATION)
+        };
+        if is_sale_op {
+            if let Some(values) = variables.as_object_mut() {
+                if !values.contains_key("soldAt") {
+                    // Preserve the original sale date: the row's creation time is
+                    // when the cashier actually made the sale, so end-of-day and
+                    // accounting land on the correct day even after days queued.
+                    if let Some(iso) = chrono::DateTime::from_timestamp(row.created_at, 0)
+                        .map(|dt| dt.to_rfc3339())
+                    {
+                        values.insert("soldAt".to_string(), serde_json::Value::String(iso));
+                    }
+                }
+            }
+        }
         let mut req = client
             .post(&api_url)
             .timeout(REQUEST_TIMEOUT)

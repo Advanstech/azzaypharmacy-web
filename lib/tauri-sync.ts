@@ -101,6 +101,7 @@ const M_SYNC_SALE = `
     $cashAmount: Float
     $momoAmount: Float
     $clientRef: String
+    $soldAt: String
   ) {
     createSale(
       userId: $userId
@@ -115,6 +116,7 @@ const M_SYNC_SALE = `
       cashAmount: $cashAmount
       momoAmount: $momoAmount
       clientRef: $clientRef
+      soldAt: $soldAt
     ) {
       id receiptNo totalAmount
     }
@@ -261,6 +263,13 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
         // own mutation+variables; regular sales map flat fields → createSale.
         if (sale.op) {
           const variables = { ...sale.op.variables };
+          // Sales must keep their original date: frozen mutation copies in rows
+          // queued before soldAt support are swapped for the canonical sale
+          // mutation, and the sale's queue timestamp supplies the original time.
+          const isSaleOp = sale.op.mutation.includes('createSale');
+          if (isSaleOp && variables.soldAt == null && sale.timestamp) {
+            variables.soldAt = new Date(sale.timestamp).toISOString();
+          }
           const offlineLease = variables._offlineLease as
             | { deviceId?: string; tokens?: Record<string, string> }
             | undefined;
@@ -279,7 +288,7 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
             delete variables._offlineAttachments;
           }
           const result = await gql<any>(
-            sale.op.mutation,
+            isSaleOp ? M_SYNC_SALE : sale.op.mutation,
             variables,
             {
               ...(sale.op.kind === 'transfer-create' ? { retryWithoutClientRef: false } : {}),
@@ -316,6 +325,7 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
             cashAmount: sale.cashAmount || undefined,
             momoAmount: sale.momoAmount || undefined,
             clientRef: sale.id, // stable idempotency key — retries dedupe server-side
+            soldAt: sale.timestamp ? new Date(sale.timestamp).toISOString() : undefined,
           });
 
           if (result?.createSale) {

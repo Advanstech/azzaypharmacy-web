@@ -651,6 +651,7 @@ export const M_CREATE_SALE = `
     $customerPhone: String
     $customerEmail: String
     $clientRef: String
+    $soldAt: String
   ) {
     createSale(
       userId: $userId
@@ -665,6 +666,7 @@ export const M_CREATE_SALE = `
       customerPhone: $customerPhone
       customerEmail: $customerEmail
       clientRef: $clientRef
+      soldAt: $soldAt
     ) {
       id clientRef totalAmount amountPaid change paymentMethod cashAmount momoAmount
       customerName customerPhone receiptNo subtotal discountAmt discountReason

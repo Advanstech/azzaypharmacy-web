@@ -1813,6 +1813,7 @@ export function StoreProvider({ children, token }: { children: ReactNode; token?
       customerPhone: args.customerPhone,
       customerEmail: args.customerEmail,
       clientRef,
+      soldAt: new Date().toISOString(),
     };
 
     // Calculate total amount for both online and offline paths
