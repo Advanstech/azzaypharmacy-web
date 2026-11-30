@@ -334,28 +334,35 @@ export async function initTauriSync() {
 }
 
 /** Push all queued sales to the server, oldest first. */
-export async function syncPendingSales(): Promise<{ synced: number; failed: number }> {
-  if (isSyncing) return { synced: 0, failed: 0 };
-  if (!isApiReachable()) {
-    // Kick a probe — if it succeeds, connectivity handler will call us back
-    forceProbe();
-    return { synced: 0, failed: 0 };
-  }
-
+export async function syncPendingSales(options: { retryParked?: boolean; apiReachable?: boolean } = {}): Promise<{ synced: number; failed: number; recovered: number }> {
+  if (isSyncing) return { synced: 0, failed: 0, recovered: 0 };
   const authUserId = getAuthUserId();
-  if (!authUserId) return { synced: 0, failed: 0 };
+  if (!authUserId) return { synced: 0, failed: 0, recovered: 0 };
 
   isSyncing = true;
   let syncedCount = 0;
   let failedCount = 0;
+  let recoveredCount = 0;
 
   try {
-    await recoverOfflineSales();
+    recoveredCount = await recoverOfflineSales();
+    if (!(options.apiReachable ?? isApiReachable())) {
+      // Kick a probe — if it succeeds, connectivity handler will call us back.
+      // Recovery still runs above so local sales are safely queued while offline.
+      forceProbe();
+      return { synced: 0, failed: 0, recovered: recoveredCount };
+    }
+
     if (isTauri()) {
       // Rust daemon owns the native SQLite outbox. Reconcile local completed
       // sales first, then kick the native drain; IndexedDB fallback rows drain
       // through this function below.
-      nativeSyncNow().catch(e => console.warn('[sync] native drain kick failed:', e));
+      try {
+        await nativeSyncNow();
+      } catch (error) {
+        failedCount++;
+        console.error('[sync] Native outbox drain failed:', error);
+      }
     }
 
     if (isTauri()) {
@@ -385,7 +392,7 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
             : `Synced ${syncedCount} expense request${syncedCount !== 1 ? 's' : ''}`,
         });
       }
-      return { synced: syncedCount, failed: failedCount };
+      return { synced: syncedCount, failed: failedCount, recovered: recoveredCount };
     }
 
     emitSyncEvent({
@@ -404,9 +411,9 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
       // bugs (bad deploy, missing table) that heal without any user action.
       const parked = retryCount >= MAX_RETRIES && !authPaused;
       const cooledDown = Date.now() - (sale._lastRetry || 0) > PARKED_RETRY_COOLDOWN_MS;
-      if (parked && !cooledDown) continue;
+      if (parked && !cooledDown && !options.retryParked) continue;
       // Re-check reachability mid-loop — bail early if we went offline
-      if (!isApiReachable()) break;
+      if (!(options.apiReachable ?? isApiReachable())) break;
 
       try {
         // Generic queued ops (held sales, future non-sale writes) carry their
@@ -587,7 +594,7 @@ export async function syncPendingSales(): Promise<{ synced: number; failed: numb
     isSyncing = false;
   }
 
-  return { synced: syncedCount, failed: failedCount };
+  return { synced: syncedCount, failed: failedCount, recovered: recoveredCount };
 }
 
 async function syncNativeExpenseAttachments(authUserId: string): Promise<{ synced: number; failed: number }> {
@@ -763,18 +770,16 @@ export async function retryQueuedOperation(id: string): Promise<void> {
   await manualSync();
 }
 
-export async function manualSync() {
+export async function manualSync(options: { retryParked?: boolean } = {}) {
   if (isTauri()) {
     const { getCurrentApiUrl } = await import('./gql');
     const reachable = await nativeProbeApi(getCurrentApiUrl()).catch(() => false);
     if (reachable) {
       await retryDeadQueue();
-      // Drain any IndexedDB fallback rows the native daemon doesn't own
-      return syncPendingSales();
     }
-    return { synced: 0, failed: 0 };
+    // syncPendingSales also restores cached local sales when the API is offline.
+    return syncPendingSales({ ...options, apiReachable: reachable });
   }
   const reachable = await forceProbe();
-  if (!reachable) return { synced: 0, failed: 0 };
-  return syncPendingSales();
+  return syncPendingSales({ ...options, apiReachable: reachable });
 }

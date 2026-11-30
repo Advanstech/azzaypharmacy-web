@@ -19,6 +19,8 @@ import { PharmaChart, MolecularBg, AnimatedCounter } from '@/components/pharma-c
 import { useBranch, useBranchFilter } from '@/lib/branch-context';
 import { BranchBanner } from '@/components/BranchBanner';
 import { gql, Q_SALES_SUMMARY } from '@/lib/gql';
+import { manualSync } from '@/lib/tauri-sync';
+import { isApiReachable } from '@/lib/connectivity';
 
 const PAYMENT_METHODS = {
   CASH: { label: 'Cash', color: '#10B981', icon: '💵' },
@@ -52,6 +54,8 @@ export default function EnhancedSalesPage() {
   const effectiveDay = useMemo(() => getEffectiveToday(), []);
   const [salesSummary, setSalesSummary] = useState<any>(null);
   const [loadingSummary, setLoadingSummary] = useState(false);
+  const [syncingSales, setSyncingSales] = useState(false);
+  const [salesSyncMessage, setSalesSyncMessage] = useState('');
   const [dateFrom, setDateFrom] = useState(() => {
     const d = new Date(); d.setDate(d.getDate() - 7);
     return d.toISOString().split('T')[0];
@@ -79,6 +83,48 @@ export default function EnhancedSalesPage() {
       .catch(e => { console.error('Failed to load sales summary', e); setSalesSummary(null); })
       .finally(() => setLoadingSummary(false));
   }, [activeBranchId, dateFrom, dateTo, refetchSales]);
+
+  const handleSyncAndRefreshSales = async () => {
+    if (syncingSales) return;
+    setSyncingSales(true);
+    setSalesSyncMessage('');
+    try {
+      const result = await manualSync({ retryParked: true });
+      await refetchSales(activeBranchId ?? undefined, dateFrom, dateTo);
+
+      let summaryFailed = false;
+      try {
+        const refreshedSummary = await gql<{ salesSummary: NonNullable<typeof salesSummary> }>(Q_SALES_SUMMARY, {
+          branchId: activeBranchId ?? undefined,
+          dateFrom,
+          dateTo,
+        });
+        setSalesSummary(refreshedSummary?.salesSummary ?? null);
+      } catch (error) {
+        console.error('Failed to refresh sales summary', error);
+        summaryFailed = true;
+      }
+
+      const summaryNotice = summaryFailed ? ' Sales totals could not be refreshed.' : '';
+      if (!isApiReachable()) {
+        const recoveredMessage = result.recovered > 0
+          ? `${result.recovered} local sale${result.recovered === 1 ? '' : 's'} recovered. `
+          : '';
+        setSalesSyncMessage(`${recoveredMessage}No API connection; local sales will sync when online.${summaryNotice}`);
+      } else if (result.failed > 0) {
+        setSalesSyncMessage(`${result.synced} synced; ${result.failed} queued change${result.failed === 1 ? '' : 's'} need attention.${summaryNotice}`);
+      } else if (result.recovered > 0) {
+        setSalesSyncMessage(`${result.recovered} local sale${result.recovered === 1 ? '' : 's'} recovered from device storage. Sales list refreshed.${summaryNotice}`);
+      } else {
+        setSalesSyncMessage(`Sync check complete. Sales list refreshed.${summaryNotice}`);
+      }
+    } catch (error) {
+      console.error('Failed to sync and refresh sales', error);
+      setSalesSyncMessage(`Sales sync failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setSyncingSales(false);
+    }
+  };
 
   // Metric-period buttons control the date range used for both KPIs and table.
   useEffect(() => {
@@ -1016,10 +1062,22 @@ export default function EnhancedSalesPage() {
             <input type="date" value={dateFrom} onChange={e => setDateFrom(e.target.value)} className="px-4 py-2.5 rounded-xl text-sm focus:outline-none" style={{ background: card.inputBg, border: `1px solid ${card.border}`, color: card.text }} />
             <input type="date" value={dateTo} onChange={e => setDateTo(e.target.value)} className="px-4 py-2.5 rounded-xl text-sm focus:outline-none" style={{ background: card.inputBg, border: `1px solid ${card.border}`, color: card.text }} />
           </div>
-          <button onClick={() => refetchSales(activeBranchId ?? undefined)} className="flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium" style={{ background: card.primaryBg, color: card.primary, border: `1px solid ${card.primaryBorder}` }}>
-            <RefreshCw size={14} />
-            Refresh
-          </button>
+          <div className="flex flex-col items-end gap-1">
+            <button
+              onClick={handleSyncAndRefreshSales}
+              disabled={syncingSales}
+              className="flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium disabled:opacity-60"
+              style={{ background: card.primaryBg, color: card.primary, border: `1px solid ${card.primaryBorder}` }}
+            >
+              <RefreshCw size={14} className={syncingSales ? 'animate-spin' : ''} />
+              {syncingSales ? 'Syncing…' : 'Sync & Refresh'}
+            </button>
+            {salesSyncMessage && (
+              <span role="status" aria-live="polite" className="max-w-64 text-right text-[10px]" style={{ color: card.muted }}>
+                {salesSyncMessage}
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Table */}
