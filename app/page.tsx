@@ -1046,7 +1046,7 @@ export default function LoginPage() {
               }
               exit={{ opacity: 0, scale: 0.92, y: 20 }}
               transition={{ duration: 0.3 }}
-              className="relative w-full max-w-sm rounded-[32px] overflow-hidden border p-6 sm:p-7 shadow-2xl"
+              className="relative w-full max-w-sm max-h-full overflow-y-auto overflow-x-hidden rounded-[32px] border p-6 sm:p-7 shadow-2xl"
               style={{
                 background: isDark
                   ? 'linear-gradient(165deg, rgba(15, 23, 42, 0.96) 0%, rgba(10, 15, 29, 0.98) 100%)'
@@ -1071,7 +1071,7 @@ export default function LoginPage() {
               </button>
 
               {/* Staff Header */}
-              <div className="flex flex-col items-center text-center mb-6">
+              <div className="flex flex-col items-center text-center mb-4">
                 <div
                   className="w-16 h-16 sm:w-20 sm:h-20 rounded-[24px] flex items-center justify-center text-xl sm:text-2xl font-black text-white shadow-xl mb-3"
                   style={{
@@ -1113,7 +1113,7 @@ export default function LoginPage() {
               {authMode === 'pin' ? (
                 <div className="flex flex-col items-center">
                   {/* PIN Dots Display */}
-                  <div className="flex items-center gap-3 mb-6 h-4">
+                  <div className="flex items-center gap-3 mb-4 h-4">
                     {Array.from({ length: pin.length > 4 ? 6 : 4 }, (_, index) => index).map((index) => {
                       const isFilled = pin.length > index;
                       return (
@@ -1157,14 +1157,14 @@ export default function LoginPage() {
                   </div>
 
                   {/* Numpad 3x4 */}
-                  <div className="grid grid-cols-3 gap-2.5 w-full max-w-[260px] mb-5">
+                  <div className="grid grid-cols-3 gap-2 w-full max-w-[260px] mb-4">
                     {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
                       <button
                         key={digit}
                         type="button"
                         disabled={isVerifying}
                         onClick={() => handlePinDigit(digit)}
-                        className="h-14 rounded-2xl font-bold text-xl flex items-center justify-center transition-all active:scale-95 border hover:bg-black/5 dark:hover:bg-white/10"
+                        className="h-[clamp(2.75rem,7vh,3.5rem)] rounded-2xl font-bold text-xl flex items-center justify-center transition-all active:scale-95 border hover:bg-black/5 dark:hover:bg-white/10"
                         style={{
                           background: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.02)',
                           borderColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.05)',
@@ -1180,7 +1180,7 @@ export default function LoginPage() {
                       type="button"
                       disabled={isVerifying}
                       onClick={handlePinClear}
-                      className="h-14 rounded-2xl text-xs font-bold uppercase tracking-wider flex items-center justify-center transition-all active:scale-95 border opacity-70 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10"
+                      className="h-[clamp(2.75rem,7vh,3.5rem)] rounded-2xl text-xs font-bold uppercase tracking-wider flex items-center justify-center transition-all active:scale-95 border opacity-70 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10"
                       style={{
                         background: isDark ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.02)',
                         borderColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)',
@@ -1194,7 +1194,7 @@ export default function LoginPage() {
                       type="button"
                       disabled={isVerifying}
                       onClick={() => handlePinDigit('0')}
-                      className="h-14 rounded-2xl font-bold text-xl flex items-center justify-center transition-all active:scale-95 border hover:bg-black/5 dark:hover:bg-white/10"
+                      className="h-[clamp(2.75rem,7vh,3.5rem)] rounded-2xl font-bold text-xl flex items-center justify-center transition-all active:scale-95 border hover:bg-black/5 dark:hover:bg-white/10"
                       style={{
                         background: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.02)',
                         borderColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.05)',
@@ -1209,7 +1209,7 @@ export default function LoginPage() {
                       type="button"
                       disabled={isVerifying}
                       onClick={handlePinBackspace}
-                      className="h-14 rounded-2xl flex items-center justify-center transition-all active:scale-95 border opacity-70 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10"
+                      className="h-[clamp(2.75rem,7vh,3.5rem)] rounded-2xl flex items-center justify-center transition-all active:scale-95 border opacity-70 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10"
                       style={{
                         background: isDark ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.02)',
                         borderColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)',
@@ -1224,7 +1224,7 @@ export default function LoginPage() {
                     type="button"
                     disabled={isVerifying || pin.length < 4 || pin.length > 6}
                     onClick={() => submitAuth(pin)}
-                    className="w-full py-3.5 mb-4 rounded-2xl font-bold text-sm text-white transition-all shadow-lg flex items-center justify-center gap-2 disabled:cursor-not-allowed"
+                    className="w-full py-3.5 mb-3 rounded-2xl font-bold text-sm text-white transition-all shadow-lg flex items-center justify-center gap-2 disabled:cursor-not-allowed"
                     style={{
                       background: 'linear-gradient(135deg, #059669 0%, #10B981 100%)',
                       opacity: isVerifying || pin.length < 4 || pin.length > 6 ? 0.7 : 1,
