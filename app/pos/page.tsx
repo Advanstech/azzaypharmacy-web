@@ -219,13 +219,16 @@ function POSInner() {
   // Thermal Receipt Print Function — silent ESC/POS via native layer in the
   // desktop app (works fully offline), HTML print dialog fallback elsewhere.
   const handlePrintReceipt = async (sale: any) => {
-    const printed = await tryThermalPrint(sale, { cashier: me?.name });
+    const printed = isTauri() && await tryThermalPrint(sale, { cashier: me?.name, branchName: activeBranchName || undefined });
     if (printed) {
       addToast({ type: 'success', title: 'Receipt printed', message: 'Sent to thermal printer.', duration: 2500 });
       return;
     }
     const printWindow = window.open('', '_blank');
-    if (!printWindow) return;
+    if (!printWindow) {
+      addToast({ type: 'error', title: 'Print window blocked', message: 'Allow pop-ups for this app or check the system default printer.' });
+      return;
+    }
 
     // Optimized for 80mm thermal printer with high-contrast black & white clarity
     const itemsHtml = sale.items.map((item: any) => {

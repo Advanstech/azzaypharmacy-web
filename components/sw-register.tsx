@@ -23,6 +23,19 @@ export function ServiceWorkerRegister() {
 
     if (!('serviceWorker' in navigator)) return;
 
+    if (process.env.NODE_ENV !== 'production') {
+      void (async () => {
+        const registrations = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(registrations.map(registration => registration.unregister()));
+
+        const appCaches = (await caches.keys()).filter(name => name.startsWith('azzay-nexus-'));
+        await Promise.all(appCaches.map(name => caches.delete(name)));
+      })().catch(error => {
+        console.warn('[NEXUS] Failed to clear service workers in development:', error);
+      });
+      return;
+    }
+
     // First: unregister ALL old service workers to clear stale caches
     navigator.serviceWorker.getRegistrations().then((registrations) => {
       const oldWorkers = registrations.filter(

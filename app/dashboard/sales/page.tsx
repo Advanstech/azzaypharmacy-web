@@ -21,6 +21,9 @@ import { BranchBanner } from '@/components/BranchBanner';
 import { gql, Q_SALES_SUMMARY } from '@/lib/gql';
 import { manualSync } from '@/lib/tauri-sync';
 import { isApiReachable } from '@/lib/connectivity';
+import { tryThermalPrint } from '@/lib/print';
+import { useToast } from '@/components/pharma-toast';
+import { isTauri } from '@/lib/tauri-native';
 
 const PAYMENT_METHODS = {
   CASH: { label: 'Cash', color: '#10B981', icon: '💵' },
@@ -45,6 +48,7 @@ export default function EnhancedSalesPage() {
   const { sales, loadingSales, refetchSales, me, products, customers, requestRefund, deleteSale } = useStore();
   const { user } = useCustomAuth();
   const { branches, activeBranchId } = useBranch();
+  const { addToast } = useToast();
 
   const role = me?.role || user?.role || user?.user_metadata?.role;
   const isManager = ['SE_ADMIN', 'ROOT', 'OWNER', 'MANAGER', 'HEAD_PHARMACIST'].includes(role || '');
@@ -159,6 +163,7 @@ export default function EnhancedSalesPage() {
   }, [metricPeriod]);
 
   const [selectedSale, setSelectedSale] = useState<any>(null);
+  const [printingSaleKey, setPrintingSaleKey] = useState<string | null>(null);
   const [showDetailsModal, setShowDetailsModal] = useState(false);
   const [showRefundModal, setShowRefundModal] = useState(false);
   const [showScrollTop, setShowScrollTop] = useState(false);
@@ -181,18 +186,34 @@ export default function EnhancedSalesPage() {
 
   const isDark = mounted && (resolvedTheme === 'dark' || theme === 'dark');
 
-  const handlePrint = (sale: any) => {
-    const printWindow = window.open('', '_blank');
-    if (!printWindow) return;
-    const saleBranch = branches.find(b => b.id === sale.branchId);
+  const handlePrint = async (sale: any) => {
+    if (printingSaleKey !== null) return;
+    const saleKey = String(sale.id ?? sale.receiptNo ?? '');
+    setPrintingSaleKey(saleKey);
+    try {
+      const saleBranch = branches.find(b => b.id === sale.branchId);
+      const printed = isTauri() && await tryThermalPrint(sale, {
+        branchName: saleBranch?.name || me?.branch?.name,
+        cashier: me?.name,
+      });
+      if (printed) {
+        addToast({ type: 'success', title: 'Receipt printed', message: 'Sent to thermal printer.', duration: 2500 });
+        return;
+      }
 
-    // Optimized for 80mm thermal printer with high-contrast black & white clarity
-    const itemsHtml = sale.items.map((item: any) => {
-      const itemName = item.product?.name || 'Unknown Item';
-      const qty = item.quantity;
-      const price = item.unitPrice.toFixed(2);
-      const total = (item.total || (item.quantity * item.unitPrice)).toFixed(2);
-      return `
+      const printWindow = window.open('', '_blank');
+      if (!printWindow) {
+        addToast({ type: 'error', title: 'Print window blocked', message: 'Allow pop-ups for this app or check the system default printer.' });
+        return;
+      }
+
+      // Optimized for 80mm thermal printer with high-contrast black & white clarity
+      const itemsHtml = sale.items.map((item: any) => {
+        const itemName = item.product?.name || 'Unknown Item';
+        const qty = Number(item.quantity || 0);
+        const price = Number(item.unitPrice || 0).toFixed(2);
+        const total = Number(item.total ?? (qty * Number(item.unitPrice || 0))).toFixed(2);
+        return `
         <tr>
           <td style="padding: 8px 4px; font-size: 12px; font-weight: 700; color: #000; line-height: 1.3;">${itemName}</td>
           <td style="text-align: center; padding: 8px 4px; font-size: 12px; font-weight: 600; width: 30px;">${qty}</td>
@@ -200,7 +221,7 @@ export default function EnhancedSalesPage() {
           <td style="text-align: right; padding: 8px 4px; font-size: 12px; font-weight: 800; width: 55px;">${total}</td>
         </tr>
       `;
-    }).join('');
+      }).join('');
 
     const discountRow = sale.discountAmt > 0 ? `
       <tr style="border-top: 2px solid #000;">
@@ -387,15 +408,15 @@ export default function EnhancedSalesPage() {
             ${taxRow}
             <div class="total-row">
               <span>TOTAL:</span>
-              <span>GH₵ ${sale.totalAmount.toFixed(2)}</span>
+              <span>GH₵ ${Number(sale.totalAmount || 0).toFixed(2)}</span>
             </div>
             <div class="payment-row">
               <span>Amount Paid:</span>
-              <span>GH₵ ${sale.amountPaid.toFixed(2)}</span>
+              <span>GH₵ ${Number(sale.amountPaid || 0).toFixed(2)}</span>
             </div>
             <div class="payment-row">
               <span>Change:</span>
-              <span>GH₵ ${sale.change.toFixed(2)}</span>
+              <span>GH₵ ${Number(sale.change || 0).toFixed(2)}</span>
             </div>
             <div class="payment-row" style="margin-top: 8px;">
               <span>Method:</span>
@@ -418,17 +439,28 @@ export default function EnhancedSalesPage() {
           </div>
 
           <script>
-            window.onload = function() {
+            window.addEventListener('afterprint', () => window.close(), { once: true });
+            window.addEventListener('load', () => {
               setTimeout(() => {
+                window.focus();
                 window.print();
-                setTimeout(() => window.close(), 100);
               }, 200);
-            };
+            }, { once: true });
           </script>
         </body>
       </html>
     `);
-    printWindow.document.close();
+      printWindow.document.close();
+    } catch (error) {
+      console.error('Failed to print receipt', error);
+      addToast({
+        type: 'error',
+        title: 'Receipt print failed',
+        message: error instanceof Error ? error.message : 'An unexpected error occurred.',
+      });
+    } finally {
+      setPrintingSaleKey(null);
+    }
   };
 
   const handleDownloadPdf = (sale: any) => {
@@ -1181,8 +1213,16 @@ export default function EnhancedSalesPage() {
                         <button onClick={() => { setSelectedSale(sale); setShowDetailsModal(true); }} className="p-1.5 rounded-lg hover:bg-blue-500/10 text-blue-500" title="View Details">
                           <Eye size={14} />
                         </button>
-                        <button className="p-1.5 rounded-lg hover:bg-slate-500/10 text-slate-500" title="Print Receipt">
-                          <Printer size={14} />
+                        <button
+                          onClick={() => handlePrint(sale)}
+                          disabled={printingSaleKey !== null}
+                          className="p-1.5 rounded-lg hover:bg-slate-500/10 text-slate-500 disabled:opacity-50"
+                          title={printingSaleKey === String(sale.id ?? sale.receiptNo ?? '') ? 'Printing receipt…' : 'Print Receipt'}
+                          aria-label={printingSaleKey === String(sale.id ?? sale.receiptNo ?? '') ? 'Printing receipt' : 'Print receipt'}
+                        >
+                          {printingSaleKey === String(sale.id ?? sale.receiptNo ?? '')
+                            ? <Loader2 size={14} className="animate-spin" />
+                            : <Printer size={14} />}
                         </button>
                         {isRefunded ? (
                           <span className="p-1.5 rounded-lg text-red-500" title="Already Refunded">
@@ -1544,11 +1584,14 @@ export default function EnhancedSalesPage() {
                     <div className="flex flex-col gap-2.5">
                       <button 
                         onClick={() => handlePrint(selectedSale)}
+                        disabled={printingSaleKey !== null}
                         className="w-full py-3.5 rounded-2xl font-bold text-white flex items-center justify-center gap-2 transition-all active:scale-[0.98] shadow-lg hover:shadow-xl" 
                         style={{ background: `linear-gradient(135deg, ${card.primary}, #0284C7)`, boxShadow: `0 8px 20px ${card.primaryBg}` }}
                       >
-                        <Printer size={18} />
-                        Print Thermal Receipt
+                        {printingSaleKey === String(selectedSale.id ?? selectedSale.receiptNo ?? '')
+                          ? <Loader2 size={18} className="animate-spin" />
+                          : <Printer size={18} />}
+                        {printingSaleKey === String(selectedSale.id ?? selectedSale.receiptNo ?? '') ? 'Printing…' : 'Print Thermal Receipt'}
                       </button>
                       
                       <div className="flex gap-2">
